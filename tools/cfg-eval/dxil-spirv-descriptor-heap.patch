@@ -1,0 +1,99 @@
+diff --git a/spirv_module.cpp b/spirv_module.cpp
+index 537bf725..af7fc8c9 100644
+--- a/spirv_module.cpp
++++ b/spirv_module.cpp
+@@ -4213,6 +4213,13 @@ Operation *SPIRVModule::allocate_op(spv::Op op, spv::Id id, spv::Id type_id)
+ 	return impl->operation_pool.allocate(op, id, type_id);
+ }
+ 
++spv::Id SPIRVModule::create_untyped_variable(spv::StorageClass storage, spv::Id data_type, const char *name)
++{
++	spv::Id id = impl->builder.createUntypedVariable(storage, data_type, name);
++	impl->register_active_variable(storage, id);
++	return id;
++}
++
+ spv::Id SPIRVModule::create_variable(spv::StorageClass storage, spv::Id type, const char *name)
+ {
+ 	return impl->create_variable(storage, type, name);
+diff --git a/spirv_module.hpp b/spirv_module.hpp
+index 2d53ac60..9307558f 100644
+--- a/spirv_module.hpp
++++ b/spirv_module.hpp
+@@ -143,6 +143,8 @@ public:
+ 	Operation *allocate_op(spv::Op op, spv::Id id, spv::Id type_id);
+ 
+ 	spv::Id create_variable(spv::StorageClass storage, spv::Id type, const char *name = nullptr);
++	// An OpUntypedVariableKHR registered with the entry point (larp-vk patch).
++	spv::Id create_untyped_variable(spv::StorageClass storage, spv::Id data_type = 0, const char *name = nullptr);
+ 	spv::Id create_variable_with_initializer(spv::StorageClass storage, spv::Id type, spv::Id initializer,
+ 	                                         const char *name = nullptr);
+ 
+diff --git a/third_party/glslang-spirv/SpvBuilder.cpp b/third_party/glslang-spirv/SpvBuilder.cpp
+index 2860bda7..a214cda8 100644
+--- a/third_party/glslang-spirv/SpvBuilder.cpp
++++ b/third_party/glslang-spirv/SpvBuilder.cpp
+@@ -282,6 +282,47 @@ Id Builder::makePointer(StorageClass storageClass, Id pointee)
+     return type->getResultId();
+ }
+ 
++Id Builder::makeBufferTypeEXT(StorageClass storageClass)
++{
++    Instruction* type = new Instruction(getUniqueId(), NoType, OpTypeBufferEXT);
++    type->addImmediateOperand(storageClass);
++    constantsTypesGlobals.push_back(std::unique_ptr<Instruction>(type));
++    module.mapInstruction(type);
++    return type->getResultId();
++}
++
++Id Builder::makeConstantSizeOfEXT(Id resultType, Id type)
++{
++    Instruction* c = new Instruction(getUniqueId(), resultType, OpConstantSizeOfEXT);
++    c->addIdOperand(type);
++    constantsTypesGlobals.push_back(std::unique_ptr<Instruction>(c));
++    module.mapInstruction(c);
++    return c->getResultId();
++}
++
++void Builder::addDecorationId(Id id, Decoration decoration, const dxil_spv::Vector<Id>& ids)
++{
++    Instruction* dec = new Instruction(OpDecorateId);
++    dec->addIdOperand(id);
++    dec->addImmediateOperand(decoration);
++    for (Id i : ids)
++        dec->addIdOperand(i);
++    decorations.push_back(std::unique_ptr<Instruction>(dec));
++}
++
++Id Builder::createUntypedVariable(StorageClass storageClass, Id dataType, const char* name)
++{
++    Instruction* inst = new Instruction(getUniqueId(), makeUntypedPointer(storageClass), OpUntypedVariableKHR);
++    inst->addImmediateOperand(storageClass);
++    if (dataType)
++        inst->addIdOperand(dataType);
++    constantsTypesGlobals.push_back(std::unique_ptr<Instruction>(inst));
++    module.mapInstruction(inst);
++    if (name)
++        addName(inst->getResultId(), name);
++    return inst->getResultId();
++}
++
+ Id Builder::makeUntypedPointer(StorageClass storageClass)
+ {
+     // try to find it
+diff --git a/third_party/glslang-spirv/SpvBuilder.h b/third_party/glslang-spirv/SpvBuilder.h
+index 2b8ea372..9c8af2fd 100755
+--- a/third_party/glslang-spirv/SpvBuilder.h
++++ b/third_party/glslang-spirv/SpvBuilder.h
+@@ -123,6 +123,11 @@ public:
+     Id makeBoolType();
+     Id makePointer(StorageClass, Id type);
+     Id makeUntypedPointer(StorageClass);
++    // SPV_EXT_descriptor_heap (larp-vk patch).
++    Id makeBufferTypeEXT(StorageClass);
++    Id makeConstantSizeOfEXT(Id resultType, Id type);
++    void addDecorationId(Id, Decoration, const dxil_spv::Vector<Id>& ids);
++    Id createUntypedVariable(StorageClass, Id dataType = 0, const char* name = 0);
+     Id makeIntegerType(int width, bool hasSign);   // generic
+     Id makeIntType(int width) { return makeIntegerType(width, true); }
+     Id makeUintType(int width) { return makeIntegerType(width, false); }

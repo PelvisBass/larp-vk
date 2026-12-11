@@ -1,0 +1,11 @@
+/build*/
+/out/
+/.cache/
+compile_commands.json
+*.spv
+*.larpcase
+/cases-local/
+.vscode/
+.idea/
+__pycache__/
+*.pyc

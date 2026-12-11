@@ -1,0 +1,1150 @@
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index c1583fe..76b0751 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -362,6 +362,7 @@ fn translate(
+         Ok(p) => p,
+         Err(e) => return t.fail(e.to_string(), example),
+     };
++    larp_shader::emit::larpvk_set_container(&hash);
+     translate_programs(&container, &hash, programs, &example, t, checks);
+ }
+ 
+@@ -561,6 +562,18 @@ fn check(
+     checks: &mut Checks,
+     label: impl Fn() -> String,
+ ) {
++    // larp-vk probe: the user-data dwords each translated shader reads.
++    if let Some(path) = std::env::var_os("LARPVK_UD_DUMP") {
++        use std::io::Write as _;
++        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++        let mut idx: Vec<u32> = shader.user_data.iter().map(|u| u.index).collect();
++        idx.sort_unstable();
++        idx.dedup();
++        let _g = LOCK.lock();
++        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++            let _ = writeln!(f, "{:?} {} {:?}", shader.stage, shader.user_data_dwords(), idx);
++        }
++    }
+     if t.list && !shader.half_views.is_empty() {
+         t.lines.push(format!(
+             "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 5133338..cf85b0b 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1724,6 +1724,13 @@ impl HostHeap {
+         // by `crate::slotfree`). Asked only of a making that would change
+         // the slot.
+         let current = if view.is_some() { key } else { 0 };
++        // larp-vk probe (S1 "Tables at draw time"): how many frames since a
++        // title slot last changed, at each change, so reuse while earlier
++        // frames are in flight shows.
++        #[cfg(feature = "diagnostics")]
++        if prev_made != 0 && current != 0 && prev_made != current {
++            larpvk_slot_reuse(index, for_draw);
++        }
+         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+             return view;
+         }
+@@ -2006,6 +2013,19 @@ impl HostHeap {
+     /// title and host addresses of a buffer view (diagnostics). "null" for
+     /// a slot never made or left null.
+     #[cfg(feature = "diagnostics")]
++    /// larp-vk probe: the view title slot `index` of this heap was made from.
++    pub(crate) fn larpvk_view(&self, index: u32) -> Option<View> {
++        let _stripe = self.made_locks[self.stripes.at(index)]
++            .0
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
++        if key == 0 {
++            return None;
++        }
++        view_at(key as u32, (key >> 32) as u32)
++    }
++
+     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+         let _stripe = self.made_locks[self.stripes.at(index)]
+             .0
+@@ -5259,3 +5279,48 @@ mod tests {
+         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+     }
+ }
++
++/// larp-vk probe: gaps in frames between changes of one title slot's
++/// record, by who saw the change (a device call or a draw reading the
++/// table). Logged every 20,000 changes and on the first of each frame
++/// that is a multiple of 3,600.
++#[cfg(feature = "diagnostics")]
++fn larpvk_slot_reuse(index: u32, for_draw: bool) {
++    use std::collections::HashMap;
++    use std::sync::Mutex;
++    struct Reuse {
++        last: HashMap<u32, u64>,
++        gaps: [[u64; 7]; 2],
++        slots: [std::collections::HashSet<u32>; 2],
++        changes: u64,
++        logged_frame: u64,
++    }
++    static R: Mutex<Option<Reuse>> = Mutex::new(None);
++    let frame = crate::frame::current();
++    let mut g = R.lock().unwrap_or_else(|e| e.into_inner());
++    let r = g.get_or_insert_with(|| Reuse {
++        last: HashMap::new(),
++        gaps: [[0; 7]; 2],
++        slots: Default::default(),
++        changes: 0,
++        logged_frame: 0,
++    });
++    let who = usize::from(for_draw);
++    if let Some(prev) = r.last.insert(index, frame) {
++        let gap = frame.saturating_sub(prev);
++        let b = match gap { 0 => 0, 1 => 1, 2 => 2, 3 => 3, 4..=7 => 4, 8..=59 => 5, _ => 6 };
++        r.gaps[who][b] += 1;
++        if gap <= 2 {
++            r.slots[who].insert(index);
++        }
++    }
++    r.changes += 1;
++    if r.changes % 20_000 == 0 || (frame % 3600 == 0 && r.logged_frame != frame) {
++        r.logged_frame = frame;
++        tracing::info!(
++            target: "larpvk_probe",
++            "slot reuse frame={frame} changes={} device_gaps(0,1,2,3,4-7,8-59,60+)={:?} draw_gaps={:?} slots_reused_within_2_frames device={} draw={}",
++            r.changes, r.gaps[0], r.gaps[1], r.slots[0].len(), r.slots[1].len()
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index c7c5025..96c0526 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1415,6 +1415,9 @@ const SINGLES_AT_ONCE: u32 = 16;
+ /// The most entries a table's list has: a selected entry past it (an index
+ /// from a root constant) is not written.
+ const LIST_MOST: u32 = 1 << 14;
++/// larp-vk probe: entries of a computed-index table the recorder copies.
++#[cfg(feature = "diagnostics")]
++const LARPVK_TABLE_PROBE: u32 = 8;
+ 
+ /// How many of the entries of `table`, a handle that lies in `heap`
+ /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
+@@ -4262,6 +4265,8 @@ impl State {
+         crate::passrec::after(list, recorded);
+         #[cfg(feature = "diagnostics")]
+         self.note_views(list, true, None);
++        #[cfg(feature = "diagnostics")]
++        larpvk_count_dispatch(&p.stages[0].shader.hash, [x, y, z]);
+         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+@@ -4277,6 +4282,35 @@ impl State {
+         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+         let (targets, depth): (&[usize], _) =
+             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
++        // larp-vk probe: this execution's viewport, scissor and user data
++        // (a frame dump has one draw's, and they change between draws).
++        let what = || {
++            use std::fmt::Write as _;
++            let mut text = what();
++            if !compute {
++                if let Some(v) = self.viewports.first() {
++                    let _ = write!(text, " viewport [{} {} {} {} depth {}..{}]", v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth);
++                }
++                if let Some(r) = self.scissors.first() {
++                    let _ = write!(text, " scissor [{} {} {} {}]", r.left, r.top, r.right, r.bottom);
++                }
++            }
++            if !compute {
++                let _ = write!(text, " state [{}]", p.state);
++            }
++            let _ = write!(text, " user [");
++            for stage in &p.stages {
++                for u in &stage.translated().host.user_data {
++                    let v = match u.root {
++                        RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
++                        _ => self.user_value(compute, u.slot, u.root, u.dword),
++                    };
++                    let _ = write!(text, " {}:u{}={v:#x}@s{}{}", stage.shader.stage, u.index, u.slot, if u.root == RootType::Table { "T" } else { "" });
++                }
++            }
++            let _ = write!(text, " ]");
++            text
++        };
+         crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+     }
+ 
+@@ -4313,6 +4347,78 @@ impl State {
+                     }
+                 }
+             }
++            // larp-vk probe: tables the plan names no entry of (the program
++            // computes its heap index): their first entries that hold views,
++            // so the recorder copies what such programs read too.
++            for u in &stage.translated().host.user_data {
++                if u.root != RootType::Table || out.iter().any(|n| n.stage == stage.shader.stage && n.slot == u.slot) {
++                    continue;
++                }
++                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
++                // and the entries `LARP_RECORD_EXTRA` names (`<slot>+<entry>,...`):
++                // ones a program finds through other user data.
++                static EXTRA: std::sync::OnceLock<Vec<(u8, u32)>> = std::sync::OnceLock::new();
++                let extra = EXTRA.get_or_init(|| {
++                    std::env::var("LARP_RECORD_EXTRA")
++                        .unwrap_or_default()
++                        .split(',')
++                        .filter_map(|e| e.split_once('+'))
++                        .filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
++                        .collect()
++                });
++                let wanted = (0..LARPVK_TABLE_PROBE).chain(extra.iter().filter(|e| e.0 == u.slot).map(|e| e.1));
++                for k in wanted {
++                    if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
++                        out.push(crate::passrec::Named { stage: stage.shader.stage, slot: u.slot, entry: k, view });
++                    }
++                }
++            }
++            // larp-vk probe: title heap slots a program indexes directly
++            // (`LARP_RECORD_HEAP=<index>,...`), recorded as slot 250
++            // (`crate::passrec::HEAP_SLOT`), entry the index.
++            // `auto`: for each user dword with bit 28 set, slot `dword & 1023`
++            // (the translated programs test bit 28 and then index the heap so).
++            static HEAP: std::sync::OnceLock<(bool, Vec<u32>)> = std::sync::OnceLock::new();
++            let (auto, listed) = HEAP.get_or_init(|| {
++                let v = std::env::var("LARP_RECORD_HEAP").unwrap_or_default();
++                (v.split(',').any(|e| e.trim() == "auto"), v.split(',').filter_map(|e| e.trim().parse().ok()).collect())
++            });
++            let mut heap = listed.clone();
++            if *auto {
++                for u in &stage.translated().host.user_data {
++                    if u.root == RootType::Constants {
++                        let v = self.user_value(compute, u.slot, u.root, u.dword);
++                        if v & (1 << 28) != 0 {
++                            heap.push(v & 1023);
++                        }
++                    }
++                }
++                heap.sort_unstable();
++                heap.dedup();
++            }
++            if !heap.is_empty() && self.heaps[0] != 0 && !out.iter().any(|n| n.stage == stage.shader.stage && n.slot == crate::passrec::HEAP_SLOT) {
++                if let Some(h) = crate::descriptor::heap(self.heaps[0] as This).host() {
++                    for &k in &heap {
++                        if let Some(view) = h.larpvk_view(k) {
++                            out.push(crate::passrec::Named { stage: stage.shader.stage, slot: crate::passrec::HEAP_SLOT, entry: k, view });
++                        }
++                    }
++                }
++            }
++            // larp-vk probe: root shader resource views, as constants of
++            // up to 1 MiB, what the host copy holds (`passrec` names them `root<slot>`).
++            for &(slot, _) in &stage.root_srvs {
++                if let Some(&Root::View(address, _)) = roots.get(usize::from(slot))
++                    && address != 0
++                {
++                    out.push(crate::passrec::Named {
++                        stage: stage.shader.stage,
++                        slot,
++                        entry: crate::passrec::ROOT_ENTRY,
++                        view: crate::descriptor::View::Constant(address, crate::passrec::ROOT_MAX),
++                    });
++                }
++            }
+         }
+         out
+     }
+@@ -4745,6 +4851,8 @@ impl State {
+                     _ => self.user_value(compute, u.slot, u.root, u.dword),
+                 };
+                 let _ = write!(text, " u{}={v:#x}", u.index);
++                // larp-vk probe: the root slot and kind the dword feeds.
++                let _ = write!(text, "@s{}{}", u.slot, if u.root == RootType::Table { "T" } else { "" });
+                 let index = if u.root == RootType::Table { v / 32 } else { v };
+                 if let Some(slot) = views.and_then(|h| h.describe_slot(index)) {
+                     let _ = write!(text, " [heap {index}: {slot}]");
+@@ -6969,6 +7077,10 @@ impl State {
+         let recorded = self.record_before(list, kind == DISPATCH, || {
+             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
+         });
++        #[cfg(feature = "diagnostics")]
++        if parts.is_none() {
++            crate::passrec::arguments(list, &recorded, arguments, &bounded, at, len);
++        }
+         // SAFETY: an open list with everything set; the scratch buffer and
+         // host copies are kept alive by the list, and the signature is cached.
+         unsafe {
+@@ -8000,3 +8112,23 @@ mod hud_scissors_reuse_tests {
+         assert_eq!(output.capacity(), capacity);
+     }
+ }
++
++/// larp-vk probe: dispatches per compute program (hash), with the last
++/// group counts, logged every 3,600 frames.
++#[cfg(feature = "diagnostics")]
++fn larpvk_count_dispatch(hash: &str, groups: [u32; 3]) {
++    static C: std::sync::Mutex<Option<(std::collections::HashMap<String, (u64, [u32; 3])>, u64)>> = std::sync::Mutex::new(None);
++    let frame = crate::frame::current();
++    let mut g = C.lock().unwrap_or_else(|e| e.into_inner());
++    let (m, logged) = g.get_or_insert_with(|| (std::collections::HashMap::new(), 0));
++    let e = m.entry(hash.to_owned()).or_insert((0, groups));
++    e.0 += 1;
++    e.1 = groups;
++    if frame % 3600 == 0 && *logged != frame {
++        *logged = frame;
++        let mut v: Vec<_> = m.iter().collect();
++        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
++        let text: Vec<String> = v.iter().map(|(h, (n, g))| format!("{h}:{n}:{}x{}x{}", g[0], g[1], g[2])).collect();
++        tracing::info!(target: "larpvk_probe", "dispatches frame={frame} programs={} {}", v.len(), text.join(" "));
++    }
++}
+diff --git a/crates/larp-gpu/src/passrec.rs b/crates/larp-gpu/src/passrec.rs
+index 5d7523e..6ee6bb2 100644
+--- a/crates/larp-gpu/src/passrec.rs
++++ b/crates/larp-gpu/src/passrec.rs
+@@ -61,7 +61,13 @@ struct Watch {
+ /// presents later, so at that present the ring must still hold b-1 to b+4.
+ const RING_FRAMES: usize = 8;
+ /// The most bytes of one constant range kept.
+-const CONST_MAX: u32 = 4096;
++const CONST_MAX: u32 = 1 << 20; // larp-vk probe: was 4096
++/// larp-vk probe: a root view is copied to the end of the host copy holding
++/// it, up to this; one copy per frame and address (`ROOT_SEEN`).
++pub(crate) const ROOT_MAX: u32 = 256 << 20;
++/// larp-vk probe: the slot views of title heap slots are recorded as (`t250+<index>`).
++pub(crate) const HEAP_SLOT: u8 = 250;
++static ROOT_SEEN: Mutex<Option<(u64, std::collections::HashMap<(u64, u32), Dest>)>> = Mutex::new(None);
+ /// Saves of the ring at most, and the frames between two.
+ const MOST_SAVES: u32 = 6;
+ const REARM: u64 = 120;
+@@ -571,6 +577,9 @@ pub(crate) struct Named {
+     pub(crate) view: View,
+ }
+ 
++/// larp-vk probe: the entry a root view's [`Named`] has (`crate::draw`).
++pub(crate) const ROOT_ENTRY: u32 = u32::MAX;
++
+ /// What [`after`] copies of an execution [`before`] took.
+ pub(crate) struct Token {
+     list: u64,
+@@ -633,7 +642,11 @@ pub(crate) fn before(
+             *f = (record_frame, 0);
+         }
+         f.1 += 1;
+-        f.1 <= c.first
++        // larp-vk probe: `LARP_RECORD_EVERY=<k>` keeps every k-th execution
++        // of the frame (up to `first` of them), not the first ones.
++        static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++        let every = *EVERY.get_or_init(|| std::env::var("LARP_RECORD_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1));
++        (f.1 - 1) % every == 0 && (f.1 - 1) / every < c.first
+     };
+     let id = NEXT.fetch_add(1, Relaxed);
+     let list_id = list.id();
+@@ -665,9 +678,30 @@ pub(crate) fn before(
+                 && !seen.contains(&(address, size))
+             {
+                 seen.push((address, size));
+-                let place = format!("{} t{}+{} cbv", n.stage, n.slot, n.entry);
++                let place = if n.entry == ROOT_ENTRY {
++                    format!("{} root{} srv", n.stage, n.slot)
++                } else {
++                    format!("{} t{}+{} cbv", n.stage, n.slot, n.entry)
++                };
+                 constants(list, c, &mut exec, place, address, size, &mut waited);
+             }
++            // larp-vk probe: a buffer's shader view, its bytes as constants'
++            // (the replay binds both as raw buffers).
++            if texture_of(&n.view).is_none()
++                && (matches!(n.view, View::Shader(..)) || matches!(n.view, View::Placed(false, r, _) if r[0] == 1))
++                && let Some((address, size)) = crate::descriptor::host::buffer_range(&n.view)
++                && size > 0
++                && !seen.contains(&(address, size as u32))
++            {
++                seen.push((address, size as u32));
++                // larp-vk probe: a typed view's DXGI format and dimension (description words 0 and 1).
++                let typed = match &n.view {
++                    View::Shader(_, Some(d)) if d[0] != 0 => format!(" fmt{} dim{}", d[0], d[1]),
++                    _ => String::new(),
++                };
++                let place = format!("{} t{}+{} buf{typed}", n.stage, n.slot, n.entry);
++                constants(list, c, &mut exec, place, address, size.min(u64::from(u32::MAX)) as u32, &mut waited);
++            }
+         }
+         if waited {
+             // The copies' reads done before the execution may write the bytes.
+@@ -707,6 +741,29 @@ pub(crate) fn before(
+                 let copy = texture(list, c, &tex, "in", place, resource, id, record_frame);
+                 exec.copies.push(copy);
+             }
++            // larp-vk probe: what the draw writes, as it was before (a draw
++            // that covers part of a target, blends or tests depth reads it).
++            // Role "before": never answered by an earlier copy.
++            for (i, &t) in targets.iter().enumerate().filter(|(_, t)| **t != 0) {
++                if let Some(tex) = crate::resource::host_copy_made(t as This) {
++                    exec.copies.push(texture(list, c, &tex, "before", format!("target {i}"), t, id, record_frame));
++                }
++            }
++            if let Some((d, true)) = depth.filter(|d| d.0 != 0)
++                && let Some(tex) = crate::resource::host_copy_made(d as This)
++            {
++                exec.copies.push(texture(list, c, &tex, "before", "depth".to_owned(), d, id, record_frame));
++            }
++            // larp-vk probe: placed views the registry holds.
++            for n in &named {
++                if texture_of(&n.view).is_some() || !matches!(n.view, View::Placed(false, ..)) {
++                    continue;
++                }
++                let place = format!("{} t{}+{} srv", n.stage, n.slot, n.entry);
++                if let Some(copy) = registry_texture(list, &n.view, place, id, record_frame) {
++                    exec.copies.push(copy);
++                }
++            }
+         }
+     } else {
+         add(at::COUNTED, 1);
+@@ -969,6 +1026,129 @@ fn texture(
+     copy
+ }
+ 
++/// larp-vk probe: the indirect arguments an execution reads, `len` bytes
++/// at `offset` in `from` (the title's at `address`), as one more constant
++/// range of the execution `token` names (`indirect arguments`).
++pub(crate) fn arguments(list: &HostList, token: &Option<Token>, address: u64, from: &ID3D12Resource, offset: u64, len: u64) {
++    let Some(token) = token else { return };
++    if len == 0 || len > u64::from(CONST_MAX) {
++        return;
++    }
++    let tail = format!("e{}-args.bin", token.id);
++    let Ok((into, at, dest)) = with_alloc(|a| alloc(a, len, token.record_frame, tail, None)) else { return };
++    // Whatever wrote the arguments, done before the copy reads them.
++    crate::barriers::wait(list, crate::barriers::Wait::Dump);
++    // SAFETY: an open list; both buffers are live, the destination range
++    // the copy's own.
++    unsafe { list.list.CopyBufferRegion(&into, at, from, offset, len) };
++    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++    let mut pending = lock(&PENDING);
++    if let Some(e) = pending.as_mut().and_then(|p| p.get_mut(&token.list)).and_then(|v| v.iter_mut().rev().find(|e| e.id == token.id)) {
++        e.consts.push(ConstRange {
++            place: "indirect arguments".to_owned(),
++            address,
++            size: len as u32,
++            view: len as u32,
++            bind: Vec::new(),
++            submit: None,
++            card: Ok(dest),
++        });
++    }
++}
++
++/// larp-vk probe: a placed view's texture from the fork's registry
++/// (`crate::texevents`): the title's memory detiled into a host texture,
++/// copied whole (first level; a volume's every slice) as an input.
++fn registry_texture(list: &HostList, view: &View, place: String, exec: u64, record_frame: u64) -> Option<TexCopy> {
++    let (hosted, _) = crate::texevents::lookup(view).ok()?;
++    let texture = hosted.made()?.clone();
++    let d = *hosted.desc();
++    let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
++    // A volume's slices are one subresource; an array's, one each.
++    let depth = if three { u32::from(d.DepthOrArraySize) } else { 1 };
++    let slices = if three { 1 } else { u32::from(d.DepthOrArraySize) };
++    let place = if slices > 1 { format!("{place} array") } else { place };
++    let mut copy = TexCopy {
++        role: "in",
++        place,
++        resource: 0,
++        host: std::ptr::from_ref(&*hosted) as usize,
++        format: d.Format.0 as u32,
++        footprint: 0,
++        size: [d.Width as u32, d.Height, u32::from(d.DepthOrArraySize)],
++        boxed: [0, 0, d.Width as u32, d.Height],
++        pitch: 0,
++        rows: 0,
++        state: hosted.rest().0 as u32,
++        outcome: Outcome::Refused("not copied"),
++    };
++    let host_device = crate::host::host()?;
++    let shape = D3D12_RESOURCE_DESC { MipLevels: 1, Alignment: 0, DepthOrArraySize: if three { d.DepthOrArraySize } else { 1 }, ..d };
++    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
++    let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
++    // SAFETY: outputs for one subresource of a description.
++    unsafe {
++        host_device.device.GetCopyableFootprints(&shape, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
++    };
++    if total == 0 || total == u64::MAX || rows == 0 {
++        return None;
++    }
++    copy.footprint = fp.Footprint.Format.0 as u32;
++    copy.pitch = fp.Footprint.RowPitch;
++    copy.rows = rows * depth * slices;
++    let slice_len = u64::from(copy.pitch) * u64::from(rows * depth);
++    let len = slice_len * u64::from(slices);
++    let (tail, header) = (copy.tail(exec), copy.header());
++    let Ok((into, offset, dest)) = with_alloc(|a| alloc(a, len, record_frame, tail, Some(header))) else {
++        copy.outcome = Outcome::Refused("no room");
++        return Some(copy);
++    };
++    fp.Offset = offset;
++    let rest = hosted.rest();
++    let moves = rest.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0 == 0;
++    let barrier = |from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
++        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++        Anonymous: D3D12_RESOURCE_BARRIER_0 {
++            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                // SAFETY: borrowed for the call; the barrier never releases it.
++                pResource: unsafe { std::mem::transmute_copy(&texture) },
++                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                StateBefore: from,
++                StateAfter: to,
++            }),
++        },
++    };
++    let l = &list.list;
++    // SAFETY: an open list; live resources; the destination range is the
++    // copy's own (`alloc`).
++    unsafe {
++        if moves {
++            l.ResourceBarrier(&[barrier(rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++        }
++        for k in 0..slices {
++            let mut at = fp;
++            at.Offset = offset + slice_len * u64::from(k);
++            let to = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&into),
++                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: at },
++            };
++            let from = D3D12_TEXTURE_COPY_LOCATION {
++                pResource: std::mem::transmute_copy(&texture),
++                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k * u32::from(d.MipLevels.max(1)) },
++            };
++            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
++        }
++        if moves {
++            l.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, rest)]);
++        }
++    }
++    copy.outcome = Outcome::Copied(dest);
++    Some(copy)
++}
++
+ /// A table's constant view of `size` bytes at `address`: the title's bytes
+ /// now, and the card's as the execution reads them if the view is in the
+ /// fed heap (a copy on the list, behind a wait for everything before it).
+@@ -986,10 +1166,14 @@ fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, addres
+         return;
+     }
+     add(at::CONSTS, 1);
+-    let kept = size.min(CONST_MAX);
++    // larp-vk probe: root views and buffer views are copied whole, up to
++    // `ROOT_MAX` (geometry pools), once per frame and address (`card_constants`).
++    let kept = if size == ROOT_MAX || place.contains(" buf") { size.min(ROOT_MAX) } else { size.min(CONST_MAX) };
+     add(at::CONSTS_CUT, u64::from(kept < size));
+-    let mut bind = vec![0u8; kept as usize];
+-    if !crate::host::read_title(address as *const u8, &mut bind) {
++    // larp-vk probe: large views only on the card (the title's copies would
++    // be hundreds of MiB a frame on the host).
++    let mut bind = vec![0u8; if kept > CONST_MAX { 0 } else { kept as usize }];
++    if bind.is_empty() || !crate::host::read_title(address as *const u8, &mut bind) {
+         bind.clear();
+     }
+     let k = exec.consts.len();
+@@ -1005,13 +1189,43 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
+     if len == 0 {
+         return Err("no bytes");
+     }
+-    let shadow = crate::heapfeed::holding(address, u64::from(len)).ok_or("not in the fed heap")?;
++    // larp-vk probe: past the fed heap, the host copy the fork binds the
++    // view from (`crate::shadow::found`, as `crate::draw`'s table constants).
++    let shadow = match crate::heapfeed::holding(address, u64::from(len)) {
++        Some(s) => s,
++        None => crate::shadow::found(address, u64::from(len)).ok_or("not in the fed heap nor a host copy")?.shared(),
++    };
+     let offset = shadow.offset_in(address).ok_or("not in the fed heap's card buffer")?;
+-    if shadow.left(address) < u64::from(len) {
++    // larp-vk probe: a root view's size is not known: what the copy holds.
++    let len = len.min(u32::try_from(shadow.left(address)).unwrap_or(u32::MAX));
++    if len == 0 {
+         return Err("past the fed heap's card buffer");
+     }
++    // larp-vk probe: deduplicate only huge pools (>= 16 MiB, e.g. geometry
++    // pools), not smaller GPU-written buffers like the 2 MiB meshlet list
++    // (`t250+153`) which compute culling rewrites between shadow cascades.
++    let root = len >= 16 << 20;
++    if root {
++        let seen = lock(&ROOT_SEEN);
++        if let Some((frame, map)) = seen.as_ref() {
++            if *frame == exec.record_frame {
++                if let Some(d) = map.get(&(address, len)) {
++                    return Ok(d.clone());
++                }
++            }
++        }
++    }
+     let tail = format!("e{}-c{k}-card.bin", exec.id);
+     let (into, at, dest) = with_alloc(|a| alloc(a, u64::from(len), exec.record_frame, tail, None))?;
++    if root {
++        let mut seen = lock(&ROOT_SEEN);
++        if seen.as_ref().map(|s| s.0) != Some(exec.record_frame) {
++            *seen = Some((exec.record_frame, std::collections::HashMap::new()));
++        }
++        if let Some((_, map)) = seen.as_mut() {
++            map.insert((address, len), dest.clone());
++        }
++    }
+     if !*waited {
+         // Whatever wrote the bytes before, done before the copy reads them.
+         crate::barriers::wait(list, crate::barriers::Wait::Dump);
+@@ -1053,7 +1267,7 @@ pub(crate) fn submitted(list: &HostList) {
+         e.submission = ordinal;
+         e.in_submission = in_submission;
+         e.frame = frame;
+-        for k in &mut e.consts {
++        for k in e.consts.iter_mut().filter(|k| k.size <= CONST_MAX) {
+             let mut now = vec![0u8; k.size as usize];
+             k.submit = crate::host::read_title(k.address as *const u8, &mut now).then_some(now);
+         }
+@@ -1179,6 +1393,28 @@ pub(crate) fn presented(frame: u64) {
+             add(at::PENDING_LOST, lost);
+         }
+     }
++    // larp-vk probe: LARPVK_RECORD_AT=<first frame>,<frames> starts and
++    // stops continuous recording as F8 would (no one at the keyboard).
++    {
++        static AT: OnceLock<Option<(u64, u64)>> = OnceLock::new();
++        if let Some((start, n)) = *AT.get_or_init(|| {
++            let v = std::env::var("LARPVK_RECORD_AT").ok()?;
++            let (a, b) = v.split_once(',')?;
++            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
++        }) {
++            if frame == start || frame == start + n {
++                TOGGLE_ASKED.store(true, Relaxed);
++            }
++        }
++        // ... or a file named `record` in the recorder's folder, taken
++        // (removed) at the present that sees it; checked every 30 frames.
++        if frame % 30 == 0 {
++            let f = base().join("record");
++            if f.exists() && std::fs::remove_file(&f).is_ok() {
++                TOGGLE_ASKED.store(true, Relaxed);
++            }
++        }
++    }
+     if TOGGLE_ASKED.swap(false, Relaxed) {
+         if TOGGLE.load(Relaxed) {
+             toggle_off(frame, "F8");
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index c97e8d8..b022406 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -923,6 +923,45 @@ impl HostPipeline {
+         // The variant's sample mask: all enabled, the quad mask in its place.
+         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
++        // larp-vk probe: the state as the frame dump shows it, for both kinds.
++        let larpvk_state: String = {
++                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
++                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
++                    format!(
++                        "fail {} depth-fail {} pass {} func {}",
++                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
++                    )
++                };
++                let bounds = if depth_bounds { " bounds true" } else { "" };
++                format!(
++                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
++                    d.DepthEnable.as_bool(),
++                    d.DepthWriteMask.0,
++                    d.DepthFunc.0,
++                    d.StencilEnable.as_bool(),
++                    d.StencilReadMask,
++                    d.StencilWriteMask,
++                    face(&d.FrontFace),
++                    face(&d.BackFace),
++                    r.CullMode.0,
++                    r.FrontCounterClockwise.as_bool(),
++                    b.BlendEnable.as_bool(),
++                    b.SrcBlend.0,
++                    b.DestBlend.0,
++                    b.BlendOp.0,
++                    b.RenderTargetWriteMask
++                ) + &format!(
++                    // larp-vk probe: depth bias and clip, and every target's blend.
++                    "; bias {} clamp {} slope {} clip {}; rtv [{}]; targets [{}]",
++                    r.DepthBias,
++                    r.DepthBiasClamp,
++                    r.SlopeScaledDepthBias,
++                    r.DepthClipEnable.as_bool(),
++                    g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize].iter().map(|f| f.0.to_string()).collect::<Vec<_>>().join(" "),
++                    g.blend.RenderTarget.iter().map(|t| format!("{} {} {} {} {} {} {} {:#x}", t.BlendEnable.as_bool(), t.SrcBlend.0, t.DestBlend.0,
++                        t.BlendOp.0, t.SrcBlendAlpha.0, t.DestBlendAlpha.0, t.BlendOpAlpha.0, t.RenderTargetWriteMask)).collect::<Vec<_>>().join(", ")
++                )
++            };
+         if mesh.is_some() {
+             // "triangles": the stream names its topology (`mesh_pipeline`).
+             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+@@ -951,7 +990,7 @@ impl HostPipeline {
+                 slots: 0,
+                 inputs: Vec::new(),
+                 rects: false,
+-                state: String::new(),
++                state: larpvk_state,
+                 samples: g.samples.Count.max(1),
+                 sample_mask: g.sample_mask,
+                 quad_stage: quad_stage.is_some(),
+@@ -1082,34 +1121,7 @@ impl HostPipeline {
+             sample_mask: g.sample_mask,
+             quad_stage: quad_stage.is_some(),
+             card_name: std::sync::OnceLock::new(),
+-            state: {
+-                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+-                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+-                    format!(
+-                        "fail {} depth-fail {} pass {} func {}",
+-                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+-                    )
+-                };
+-                let bounds = if depth_bounds { " bounds true" } else { "" };
+-                format!(
+-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+-                    d.DepthEnable.as_bool(),
+-                    d.DepthWriteMask.0,
+-                    d.DepthFunc.0,
+-                    d.StencilEnable.as_bool(),
+-                    d.StencilReadMask,
+-                    d.StencilWriteMask,
+-                    face(&d.FrontFace),
+-                    face(&d.BackFace),
+-                    r.CullMode.0,
+-                    r.FrontCounterClockwise.as_bool(),
+-                    b.BlendEnable.as_bool(),
+-                    b.SrcBlend.0,
+-                    b.DestBlend.0,
+-                    b.BlendOp.0,
+-                    b.RenderTargetWriteMask
+-                )
+-            },
++            state: larpvk_state,
+         })
+     }
+ }
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index b7b0c65..29478f0 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -91,6 +91,32 @@ pub fn filled(table: u64, layout: u64) {
+         }
+     }
+     NOTE.set((table, layout));
++    #[cfg(feature = "diagnostics")]
++    larpvk_fill_reuse(table);
++}
++
++/// larp-vk probe (S1 "Tables at draw time"): frames since the same table
++/// address was last filled, at each fill; logged with the slot reuse
++/// counts' cadence (every 3,600 frames).
++#[cfg(feature = "diagnostics")]
++fn larpvk_fill_reuse(table: u64) {
++    static R: Mutex<Option<(std::collections::HashMap<u64, u64>, [u64; 7], u64, u64)>> = Mutex::new(None);
++    let frame = crate::frame::current();
++    let mut g = R.lock().unwrap_or_else(|e| e.into_inner());
++    let (last, gaps, fills, logged) = g.get_or_insert_with(|| (std::collections::HashMap::new(), [0; 7], 0, 0));
++    if let Some(prev) = last.insert(table, frame) {
++        let gap = frame.saturating_sub(prev);
++        gaps[match gap { 0 => 0, 1 => 1, 2 => 2, 3 => 3, 4..=7 => 4, 8..=59 => 5, _ => 6 }] += 1;
++    }
++    *fills += 1;
++    if frame % 3600 == 0 && *logged != frame {
++        *logged = frame;
++        tracing::info!(
++            target: "larpvk_probe",
++            "table fill reuse frame={frame} fills={fills} addresses={} gaps(0,1,2,3,4-7,8-59,60+)={gaps:?}",
++            last.len()
++        );
++    }
+ }
+ 
+ /// The layout of the calling thread's last fill, if it filled the table at
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index 0205e51..f74f510 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -469,6 +469,11 @@ pub extern "system" fn XMemVirtualAlloc(
+             "XMemVirtualAlloc: placed by the host"
+         );
+     }
++    tracing::info!(
++        target: "larpvk_probe",
++        "xmem alloc base={:#x} size={:#x} kind={:#x} flags={:#x} protect={:#x} at={:#x}",
++        base as usize, size, asked_kind, flags, asked_protect, at as usize
++    );
+     if !at.is_null() {
+         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+         if tracking() && records(kind) {
+@@ -1104,6 +1109,21 @@ pub extern "system" fn XMemMapPhysicalPages(
+     pages: *const usize,
+ ) -> *mut c_void {
+     let base = address as usize;
++    {
++        // larp-vk probe: physical page mappings (S5 A8: is aliasing live?).
++        // SAFETY: the title passes n page numbers when pages is non-null.
++        let list: Vec<usize> = if pages.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(pages, n) }.to_vec() };
++        // Runs of pages 0x10 apart (64 KiB pages in 4 KiB units): "start+count".
++        let mut runs = String::new();
++        let mut i = 0;
++        while i < list.len() {
++            let mut j = i + 1;
++            while j < list.len() && list[j] == list[j - 1] + 0x10 { j += 1; }
++            runs += &format!(" {:x}+{}", list[i], j - i);
++            i = j;
++        }
++        tracing::info!(target: "larpvk_probe", "xmem map address={base:#x} n={n} clear={} runs:{runs}", pages.is_null());
++    }
+     #[cfg(feature = "diagnostics")]
+     count_change(n, !pages.is_null());
+     let mut physical = physical();
+@@ -1274,6 +1294,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
+     if addresses.is_null() {
+         return 0;
+     }
++    tracing::info!(target: "larpvk_probe", "xmem map scatter n={n} clear={}", pages.is_null());
+     // Addresses that follow one another and are all mapped or all cleared
+     // go to `XMemMapPhysicalPages` as one run: one view for the pages that
+     // also follow one another in their section, one call to take a run
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index fc2bc3a..4cdb9e3 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -758,6 +758,102 @@ impl Module {
+     /// loops leaving both to a return and to the code after them wrong, and
+     /// the NVIDIA Linux driver crashed compiling what it made of them; the
+     /// module is not reshaped for those builds.
++    /// larp-vk probe: the block graph, one line: `n t0 t1 ...` where each
++    /// block's terminator is `r` (return), `b:<to>` or `c:<true>,<false>`.
++    pub fn larpvk_cfg_line(&self) -> String {
++        let mut s = format!("{}", self.blocks.len());
++        for b in &self.blocks {
++            match b.term {
++                Some(Term::Ret) | None => s.push_str(" r"),
++                Some(Term::Br(t)) => s.push_str(&format!(" b:{t}")),
++                Some(Term::CondBr(_, t, f)) => s.push_str(&format!(" c:{t},{f}")),
++            }
++        }
++        s
++    }
++
++    /// larp-vk probe: the module's structure on one line, for replays
++    /// through larp-vk's builder: types, globals, constants, function
++    /// names, then each block's phis, body and terminator. Operands are
++    /// `c<n>` constants, `i<n>` instructions, `g<n>` globals, `f<n>`
++    /// functions. A `dx.op` call carries its opcode (`D<op>`).
++    pub fn larpvk_skeleton(&self) -> String {
++        use std::fmt::Write as _;
++        let v = |x: &V| match x {
++            V::Const(n) => format!("c{n}"),
++            V::Inst(n) => format!("i{n}"),
++            V::Global(n) => format!("g{n}"),
++            V::Func(n) => format!("f{n}"),
++        };
++        let vs = |xs: &[V]| xs.iter().map(v).collect::<Vec<_>>().join(",");
++        let mut s = String::new();
++        let _ = write!(s, "T{}", self.types.len());
++        for t in &self.types {
++            let _ = match t {
++                TypeDef::Void => write!(s, " v"),
++                TypeDef::Int(b) => write!(s, " i{b}"),
++                TypeDef::Float => write!(s, " f"),
++                TypeDef::Double => write!(s, " d"),
++                TypeDef::Ptr(p, a) => write!(s, " p{}.{a}", p.0),
++                TypeDef::Struct(_, m) => write!(s, " s{}", m.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(".")),
++                TypeDef::Array(n, e) => write!(s, " a{n}.{}", e.0),
++                TypeDef::Func(r, ps) => write!(s, " F{}", std::iter::once(r.0).chain(ps.iter().map(|t| t.0)).map(|x| x.to_string()).collect::<Vec<_>>().join(".")),
++            };
++        }
++        let _ = write!(s, " G{}", self.globals.len());
++        for g in &self.globals {
++            let _ = write!(s, " {}.{}.{}", g.ty.0, g.space, g.init.map_or(-1i64, i64::from));
++        }
++        let _ = write!(s, " C{}", self.consts.len());
++        for (t, c) in &self.consts {
++            let _ = match c {
++                Const::Int(i) => write!(s, " {}:I{i}", t.0),
++                Const::Float(b) => write!(s, " {}:F{b:x}", t.0),
++                Const::Undef => write!(s, " {}:U", t.0),
++                Const::Aggregate(m) => write!(s, " {}:A{}", t.0, m.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(".")),
++            };
++        }
++        let _ = write!(s, " N{}", self.funcs.len());
++        for f in &self.funcs {
++            let _ = write!(s, " {}", f.name);
++        }
++        let _ = write!(s, " B{}", self.blocks.len());
++        for b in &self.blocks {
++            s.push_str(" {");
++            for &i in b.phis.iter().chain(b.body.iter()) {
++                let inst = &self.insts[i as usize];
++                let _ = write!(s, " {i}={}:", inst.ty.0);
++                let _ = match &inst.op {
++                    Op::Bin(o, a, b2) => write!(s, "B{}:{},{}", *o as u8, v(a), v(b2)),
++                    Op::Cast(o, a) => write!(s, "K{}:{}", *o as u8, v(a)),
++                    Op::Cmp(p, a, b2) => write!(s, "P{p}:{},{}", v(a), v(b2)),
++                    Op::Select(c, a, b2) => write!(s, "S:{},{},{}", v(c), v(a), v(b2)),
++                    Op::Extract(a, n) => write!(s, "X{n}:{}", v(a)),
++                    Op::Call(f, args) => {
++                        let name = &self.funcs[*f as usize].name;
++                        match (name.starts_with("dx.op."), args.first().and_then(|a| self.int_value(*a))) {
++                            (true, Some(op)) => write!(s, "D{op}.{f}:{}", vs(&args[1..])),
++                            _ => write!(s, "L{f}:{}", vs(args)),
++                        }
++                    }
++                    Op::Phi(inc) => write!(s, "H:{}", inc.iter().map(|(x, b)| format!("{}@{b}", v(x))).collect::<Vec<_>>().join(",")),
++                    Op::Gep(t, p, idx) => write!(s, "E{}:{},{}", t.0, v(p), vs(idx)),
++                    Op::Load(p) => write!(s, "R:{}", v(p)),
++                    Op::Store(p, x) => write!(s, "W:{},{}", v(p), v(x)),
++                    Op::AtomicRmw(o, p, x) => write!(s, "A{}:{},{}", *o as u8, v(p), v(x)),
++                    Op::CmpXchg(p, e, n) => write!(s, "Q:{},{},{}", v(p), v(e), v(n)),
++                };
++            }
++            let _ = match b.term {
++                Some(Term::Ret) | None => write!(s, " r"),
++                Some(Term::Br(t)) => write!(s, " b{t}"),
++                Some(Term::CondBr(c, t, f)) => write!(s, " c{}.{t}.{f}", v(&c)),
++            };
++            s.push_str(" }");
++        }
++        s
++    }
++
+     pub fn single_latches(&mut self) {
+         let analysis = self.analyze();
+         let split = self.split_shared_latches(&analysis.0, &analysis.2);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 06b8d38..41beec3 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -114,6 +114,7 @@ mod own_bits;
+ mod rect;
+ mod sampler;
+ mod shader;
++pub use shader::larpvk_set_container;
+ mod threading;
+ pub mod validator;
+ mod wave;
+@@ -1079,6 +1080,26 @@ fn emit_program(
+         constant_reads: l.constant_reads,
+         slot_views: l.slot_views,
+     };
++    // larp-vk probe: each program's immediate samplers, by container.
++    if let Some(path) = std::env::var_os("LARPVK_SAMPLER_DUMP") {
++        use std::io::Write as _;
++        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++        let mut line = format!("{} {:?}", shader::larpvk_container(), shader.stage);
++        for u in &shader.user_data {
++            line += &format!(" u{}={}:{:?}:{}", u.index, u.slot, u.root, u.dword);
++        }
++        for (n, s) in shader.static_samplers.iter().enumerate() {
++            line += &format!(
++                " s{n}={:#x},{},{},{},{},{},{},{},{},{}",
++                s.filter, s.address[0], s.address[1], s.address[2], s.mip_lod_bias, s.max_anisotropy, s.comparison,
++                s.border, s.min_lod, s.max_lod
++            );
++        }
++        let _g = LOCK.lock();
++        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++            let _ = writeln!(f, "{line}");
++        }
++    }
+     Ok((shader, wave_size))
+ }
+ 
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index fc5b2dd..d836b3e 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1137,7 +1137,90 @@ impl Shader {
+ 
+         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
+         // the module as the lowering made it, once every loop has one latch.
++        let larpvk_before = std::env::var_os("LARPVK_CFG_DUMP").map(|_| self.m.larpvk_cfg_line());
++        // LARPVK_SKELETON_PRE=1: the skeleton before single_latches instead.
++        let larpvk_pre = std::env::var_os("LARPVK_SKELETON_PRE").map(|_| self.m.larpvk_skeleton());
++        // LARPVK_EMIT_DLL: the program before single_latches (larp-vk's builder has its own).
++        let larpvk_emit_skel = std::env::var_os("LARPVK_EMIT_DLL")
++            .map(|_| format!("{kind} {}", larpvk_pre.clone().unwrap_or_else(|| self.m.larpvk_skeleton())));
+         self.m.single_latches();
++        if let (Some(before), Some(path)) = (larpvk_before, std::env::var_os("LARPVK_CFG_DUMP")) {
++            use std::io::Write as _;
++            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++            let after = self.m.larpvk_cfg_line();
++            let _g = LOCK.lock();
++            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                let _ = writeln!(f, "{kind} | {before} | {after}");
++            }
++        }
++        if let Some(path) = std::env::var_os("LARPVK_SKELETON_DUMP") {
++            use std::io::Write as _;
++            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++            let line = larpvk_pre.clone().unwrap_or_else(|| self.m.larpvk_skeleton());
++            let _g = LOCK.lock();
++            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                let _ = writeln!(f, "{kind} {line}");
++            }
++        }
++        if let Some(path) = std::env::var_os("LARPVK_SIG_DUMP") {
++            // One line a program: kind, then its inputs, outputs and (mesh)
++            // per-primitive outputs as name:index:kind:comp:interp:row:col:cols.
++            use std::io::Write as _;
++            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++            let els = |v: &[SigElement]| {
++                v.iter()
++                    .map(|e| {
++                        format!("{}:{}:{}:{}:{}:{}:{}:{}", e.name, e.index, e.kind, e.comp, e.interp,
++                                e.row.map_or(-1, |r| r as i64), e.col, e.cols)
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" ")
++            };
++            // With LARPVK_SKELETON_DUMP, first the FNV-1a hash of the
++            // program's skeleton line ("{kind} {skeleton}"), to pair them.
++            let tag = std::env::var_os("LARPVK_SKELETON_DUMP").map(|_| {
++                let skel = format!("{kind} {}", larpvk_pre.clone().unwrap_or_else(|| self.m.larpvk_skeleton()));
++                let mut h: u64 = 0xcbf29ce484222325;
++                for b in skel.bytes() {
++                    h ^= u64::from(b);
++                    h = h.wrapping_mul(0x100000001b3);
++                }
++                format!("{h:016x} ")
++            });
++            // Then threads, (mesh) max vertices, max primitives, topology, and the ShaderFlags.
++            let shape = format!(
++                "t{} m{} f{:x}",
++                self.threads.map_or("-".into(), |t| format!("{},{},{}", t[0], t[1], t[2])),
++                self.mesh.as_ref().map_or("-".into(), |m| format!("{},{},{}", m.max_vertices, m.max_primitives, m.topology)),
++                self.flags
++            );
++            let line = format!("{}{kind} | {} | {} | {} | {shape}", tag.unwrap_or_default(), els(&self.inputs), els(&self.outputs), els(&self.prims));
++            let _g = LOCK.lock();
++            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++                let _ = writeln!(f, "{line}");
++            }
++        }
++        if let Some(skel) = larpvk_emit_skel {
++            // larp-vk's emitter (plan W5): the skeleton and signature lines
++            // to larpvk_emit.dll, the SPIR-V to LARPVK_EMIT_OUT.
++            let els = |v: &[SigElement]| {
++                v.iter()
++                    .map(|e| {
++                        format!("{}:{}:{}:{}:{}:{}:{}:{}", e.name, e.index, e.kind, e.comp, e.interp,
++                                e.row.map_or(-1, |r| r as i64), e.col, e.cols)
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" ")
++            };
++            let shape = format!(
++                "t{} m{} f{:x}",
++                self.threads.map_or("-".into(), |t| format!("{},{},{}", t[0], t[1], t[2])),
++                self.mesh.as_ref().map_or("-".into(), |m| format!("{},{},{}", m.max_vertices, m.max_primitives, m.topology)),
++                self.flags
++            );
++            let sig = format!("{kind} | {} | {} | {} | {shape}", els(&self.inputs), els(&self.outputs), els(&self.prims));
++            larpvk_emit::emit(&skel, &sig, kind);
++        }
+         let bitcode = self.m.write();
+         let mut dxil = Vec::with_capacity(24 + bitcode.len());
+         dxil.extend((kind << 16 | 0x66).to_le_bytes());
+@@ -1364,3 +1447,94 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+     (out, all)
+ }
++
++/// larp-vk's emitter through its C interface (larpvk/emit/emit.h), loaded
++/// from LARPVK_EMIT_DLL. Each program's SPIR-V goes to
++/// LARPVK_EMIT_OUT/<hash>.spv, and a line to LARPVK_EMIT_OUT/emit.log:
++/// "<hash> <kind> ok <words> <opaque calls>" or "<hash> <kind> error <why>".
++/// The probe's alone (plan W5); nothing here changes what the fork does.
++mod larpvk_emit {
++    use std::ffi::{c_char, c_void, CStr};
++    use std::io::Write as _;
++    use std::sync::{Mutex, OnceLock};
++
++    #[repr(C)]
++    struct Spirv {
++        words: *mut u32,
++        word_count: usize,
++        error: *mut c_char,
++        user_data_bytes: u32,
++        root_views: *mut c_void,
++        root_view_count: usize,
++        static_samplers: *mut u32,
++        static_sampler_count: usize,
++        varyings: *mut c_void,
++        varying_count: usize,
++        opaque_calls: usize,
++    }
++    type Emit = unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut Spirv) -> i32;
++    type Free = unsafe extern "C" fn(*mut Spirv);
++
++    fn api() -> Option<(Emit, Free)> {
++        static API: OnceLock<Option<(Emit, Free)>> = OnceLock::new();
++        *API.get_or_init(|| {
++            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
++            let path = std::env::var_os("LARPVK_EMIT_DLL")?;
++            let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
++            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
++            if module.is_null() {
++                eprintln!("larpvk_emit: cannot load {}", path.to_string_lossy());
++                return None;
++            }
++            let emit = unsafe { GetProcAddress(module, b"larpvk_emit_skeleton\0".as_ptr()) }?;
++            let free = unsafe { GetProcAddress(module, b"larpvk_spirv_free\0".as_ptr()) }?;
++            Some(unsafe { (std::mem::transmute::<_, Emit>(emit), std::mem::transmute::<_, Free>(free)) })
++        })
++    }
++
++    thread_local! {
++        pub(super) static CONTAINER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
++    }
++
++    pub(super) fn emit(skel: &str, sig: &str, kind: u32) {
++        let Some((emit, free)) = api() else { return };
++        let mut h: u64 = 0xcbf29ce484222325;
++        for b in skel.bytes() {
++            h ^= u64::from(b);
++            h = h.wrapping_mul(0x100000001b3);
++        }
++        let mut out = std::mem::MaybeUninit::<Spirv>::zeroed();
++        let rc = unsafe { emit(skel.as_ptr(), skel.len(), sig.as_ptr(), sig.len(), out.as_mut_ptr()) };
++        let mut out = unsafe { out.assume_init() };
++        let line = if rc == 0 {
++            if let Some(dir) = std::env::var_os("LARPVK_EMIT_OUT") {
++                let words = unsafe { std::slice::from_raw_parts(out.words, out.word_count) };
++                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{h:016x}.spv")), bytes);
++            }
++            format!("{h:016x} {kind} ok {} {} c={}", out.word_count, out.opaque_calls, CONTAINER.with(|c| c.borrow().clone()))
++        } else {
++            let why = if out.error.is_null() { "?".into() } else { unsafe { CStr::from_ptr(out.error) }.to_string_lossy().into_owned() };
++            format!("{h:016x} {kind} error {why}")
++        };
++        unsafe { free(&mut out) };
++        static LOG: Mutex<()> = Mutex::new(());
++        if let Some(dir) = std::env::var_os("LARPVK_EMIT_OUT") {
++            let _g = LOG.lock();
++            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("emit.log")) {
++                let _ = writeln!(f, "{line}");
++            }
++        }
++    }
++}
++
++/// larp-vk probe: the container hash (as run logs name programs) of the
++/// programs the calling thread translates next, for `emit.log`'s `c=`.
++pub fn larpvk_set_container(hash: &str) {
++    larpvk_emit::CONTAINER.with(|c| *c.borrow_mut() = hash.to_owned());
++}
++
++/// larp-vk probe: the container hash set by [`larpvk_set_container`].
++pub fn larpvk_container() -> String {
++    larpvk_emit::CONTAINER.with(|c| c.borrow().clone())
++}

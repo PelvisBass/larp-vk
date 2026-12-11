@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # Arch Linux: current Vulkan headers, SPIRV-Tools and Mesa (lavapipe has
+    # VK_EXT_descriptor_heap), matching the main development machine.
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - name: Install packages
+        run: |
+          pacman -Syu --noconfirm --needed git cmake ninja clang gtest spirv-tools \
+            vulkan-icd-loader vulkan-swrast vulkan-validation-layers directx-shader-compiler
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          if [ "${{ matrix.compiler }}" = clang ]; then export CC=clang CXX=clang++; fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLARPVK_WERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test (lavapipe)
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+        run: ctest --test-dir build --output-on-failure
+      - name: vkprobe (lavapipe)
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+        run: ./build/tools/vkprobe/vkprobe
+
+  windows-cross:
+    # The static Windows build that runs under Wine/Proton (mingw-w64).
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install packages
+        run: pacman -Syu --noconfirm --needed git cmake ninja mingw-w64-gcc directx-shader-compiler
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: |
+          cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake \
+            -DLARPVK_BUILD_TESTS=OFF -DLARPVK_WERROR=ON
+      - name: Build
+        run: cmake --build build-win
