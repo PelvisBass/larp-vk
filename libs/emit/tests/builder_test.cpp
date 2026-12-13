@@ -474,3 +474,40 @@ TEST(Builder, RootViewStoresInLaterBlocksAreBounded) {
     EXPECT_EQ(ult, 4u);  // one per stored word: 1 + 1 + 2
     EXPECT_GE(cond, 4u);
 }
+
+// set_root_view_bounds: the push word carries the view's size; loads, stores
+// and atomics compare against it, and the address is masked off the word.
+TEST(Builder, RootViewSizeFromPushWord) {
+    namespace e = larpvk::emit;
+    e::Builder b;
+    b.set_root_view_bounds(true);
+    const auto i1 = b.int_type(1), i8 = b.int_type(8), i32 = b.int_type(32);
+    const uint32_t entry = b.block(), second = b.block();
+    auto k = [&](int64_t v) { return b.const_int(i32, v); };
+    const auto handle_t = b.struct_type({b.pointer_type(i8, 0)});
+    const auto bind_t = b.struct_type({i32, i32, i32, i8});
+    const e::Value bind = b.const_aggregate(bind_t, {k(0), k(0), k(1), b.const_int(i8, 1)});
+    const e::Value h = b.dx_op(entry, 217, handle_t, {bind, k(0), b.const_int(i1, 0)});
+    const e::Value off = b.opaque(entry, i32);
+    const e::Value iu = b.undef(i32);
+    const auto resret = b.struct_type({i32, i32, i32, i32, i32});
+    const e::Value ld = b.dx_op(entry, 139, resret, {h, off, iu, b.const_int(i8, 1), k(4)});
+    b.br(entry, second);
+    b.dx_op(second, 140, b.void_type(), {h, off, iu, b.extract(second, ld, 0), iu, iu, iu, b.const_int(i8, 1), k(4)});
+    const e::Value old = b.dx_op(second, 78, i32, {h, k(0), off, iu, iu, k(1)});
+    b.opaque(second, b.void_type(), {old});
+    b.ret(second);
+    const auto r = b.finish();
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(validate(r.spirv), "");
+    size_t masks = 0, shifts = 0;
+    for (size_t i = 5; i < r.spirv.size();) {
+        const uint32_t n = r.spirv[i] >> 16;
+        if (!n) break;
+        masks += (r.spirv[i] & 0xffff) == 199;  // OpBitwiseAnd (the address)
+        shifts += (r.spirv[i] & 0xffff) == 194; // OpShiftRightLogical (the size)
+        i += n;
+    }
+    EXPECT_GE(masks, 3u);  // load, store, atomic
+    EXPECT_GE(shifts, 3u);
+}

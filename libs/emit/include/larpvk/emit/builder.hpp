@@ -168,6 +168,15 @@ public:
     /// descriptor there), so an index read from bad memory cannot reach past
     /// the heap. 0 (the default): no clamp.
     void set_resource_heap_slots(uint32_t slots) noexcept { resource_heap_slots_ = slots; }
+    /// Root views carry their size. When on, each root view's 64-bit push
+    /// word is `address | (bytes / 8) << kRootViewAddressBits`: the low
+    /// kRootViewAddressBits bits are the buffer address, the rest how many
+    /// bytes from there may be read or written, in 8-byte units. Accesses at
+    /// or past that read 0 and are dropped (as past 0x7fff0000 always are).
+    /// A word with every size bit set is bounded by 0x7fff0000 only. Off (the
+    /// default): the word is the address.
+    void set_root_view_bounds(bool on) noexcept { root_view_bounds_ = on; }
+    static constexpr uint32_t kRootViewAddressBits = 36;
 
     /// Stand-in for a shader-model operation: a value of type `t` (nothing
     /// for void). `operands` are kept as uses, not emitted.
@@ -294,6 +303,7 @@ private:
     uint64_t shader_flags_ = 0;
     uint32_t root_view_base_qword_ = 0;
     uint32_t resource_heap_slots_ = 0;
+    bool root_view_bounds_ = false;
     /// Where clip distance element `e` starts in the ClipDistance array, and that array's size.
     std::pair<uint32_t, uint32_t> clip_place(const std::vector<SigElement>& sig, const SigElement& e) const;
     /// Whether signature element `e` (an input if `input`) has a form in `sig_stage_`.

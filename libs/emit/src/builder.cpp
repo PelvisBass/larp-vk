@@ -1295,9 +1295,6 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
             if (in.op == Op::PushU64 && in.code / 8 < first_qword + view_qword.size())
                 throw Failure("push_u64 at byte " + std::to_string(in.code) + ", inside the user data or root views");
         if (!view_qword.empty()) push_qwords = std::max<uint32_t>(push_qwords, first_qword + uint32_t(view_qword.size()));
-        if (push_qwords * 8 > kPushBytes || result.user_data_bytes > kPushBytes)
-            throw Failure("push data of " + std::to_string(std::max(push_qwords * 8, result.user_data_bytes)) +
-                          " bytes, over the " + std::to_string(kPushBytes) + " there are");
         auto push_variable = [&] {
             if (!push_var) {
                 Vector<spv::Id> members;
@@ -1319,6 +1316,33 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
             return push_var;
         };
         auto qword_member = [&](uint32_t q) { return (user_data ? 1 : 0) + (q - first_qword); };
+        // A root view's push word; its address, and how many bytes from it are
+        // in range (set_root_view_bounds).
+        auto view_word = [&](ops::Writer& w, const RootView& view) {
+            sb.addCapability(spv::CapabilityInt64);
+            const spv::Id u64 = sb.makeUintType(64);
+            const spv::Id p = w.op(spv::OpAccessChain, sb.makePointer(spv::StorageClassPushConstant, u64),
+                                   {push_variable(), sb.makeUintConstant(qword_member(view_qword.at({view.uav, view.reg})))});
+            return w.op(spv::OpLoad, u64, {p});
+        };
+        auto view_address = [&](ops::Writer& w, spv::Id word) {
+            if (!root_view_bounds_) return word;
+            const spv::Id u64 = sb.makeUintType(64);
+            return w.op(spv::OpBitwiseAnd, u64, {word, sb.makeUint64Constant((uint64_t(1) << kRootViewAddressBits) - 1)});
+        };
+        auto view_limit = [&](ops::Writer& w, spv::Id word) {
+            const spv::Id u32 = sb.makeUintType(32);
+            if (!root_view_bounds_) return sb.makeUintConstant(kRootViewLimit);
+            const spv::Id u64 = sb.makeUintType(64);
+            const spv::Id units = w.op(spv::OpUConvert, u32,
+                                       {w.op(spv::OpShiftRightLogical, u64, {word, sb.makeUint64Constant(kRootViewAddressBits)})});
+            const spv::Id bytes = w.op(spv::OpShiftLeftLogical, u32, {units, sb.makeUintConstant(3)});
+            const spv::Id cap = sb.makeUintConstant(kRootViewLimit);
+            return w.op(spv::OpSelect, u32, {w.op(spv::OpULessThan, sb.makeBoolType(), {bytes, cap}), bytes, cap});
+        };
+        if (push_qwords * 8 > kPushBytes || result.user_data_bytes > kPushBytes)
+            throw Failure("push data of " + std::to_string(std::max(push_qwords * 8, result.user_data_bytes)) +
+                          " bytes, over the " + std::to_string(kPushBytes) + " there are");
         const spv::Id scope_wg = sb.makeUintConstant(spv::ScopeWorkgroup);
         const spv::Id sem_rmw = sb.makeUintConstant(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask);
         const spv::Id sem_fail = sb.makeUintConstant(spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask);
@@ -2051,11 +2075,7 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                             const spv::Id as_t = sb.makeAccelerationStructureType();
                             spv::Id as;
                             if (auto view = root_view_of(a[1])) {
-                                sb.addCapability(spv::CapabilityInt64);
-                                const spv::Id u64 = sb.makeUintType(64);
-                                const spv::Id ptr64 = w.op(spv::OpAccessChain, sb.makePointer(spv::StorageClassPushConstant, u64),
-                                                           {push_variable(), sb.makeUintConstant(qword_member(view_qword.at({view->uav, view->reg})))});
-                                as = w.op(spv::OpConvertUToAccelerationStructureKHR, as_t, {w.op(spv::OpLoad, u64, {ptr64})});
+                                as = w.op(spv::OpConvertUToAccelerationStructureKHR, as_t, {view_address(w, view_word(w, *view))});
                             } else {
                                 as = heap_load(*heap_view_of(a[1]), as_t);
                             }
@@ -2347,11 +2367,8 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                         const size_t c0 = in.code == 78 ? 2 : 1;
                         spv::Id ptr, vt = rt; // the pointee's type (a signed image's is signed)
                         if (auto view = root_view_of(a[0])) {
-                            sb.addCapability(spv::CapabilityInt64);
                             const spv::Id u64 = sb.makeUintType(64);
-                            const spv::Id ptr64 = w.op(spv::OpAccessChain, sb.makePointer(spv::StorageClassPushConstant, u64),
-                                                       {push_variable(), sb.makeUintConstant(qword_member(view_qword.at({view->uav, view->reg})))});
-                            const spv::Id at = w.op(spv::OpIAdd, u64, {w.op(spv::OpLoad, u64, {ptr64}), w.op(spv::OpUConvert, u64, {id_of(a[c0])})});
+                            const spv::Id at = w.op(spv::OpIAdd, u64, {view_address(w, view_word(w, *view)), w.op(spv::OpUConvert, u64, {id_of(a[c0])})});
                             ptr = w.op(spv::OpConvertUToPtr, sb.makePointer(spv::StorageClassPhysicalStorageBuffer, u32), {at});
                         } else if (heap_raw_slot(a[0])) {
                             // Guarded by its block (guard_heap_stores).
@@ -2411,12 +2428,10 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                     case 140:
                         if (auto view = root_view_of(a[0])) {
                             // A root view: dwords at its push address + byte.
-                            sb.addCapability(spv::CapabilityInt64);
                             const spv::Id u64 = sb.makeUintType(64);
-                            const spv::Id ptr64 = w.op(spv::OpAccessChain, sb.makePointer(spv::StorageClassPushConstant, u64),
-                                                       {push_variable(), sb.makeUintConstant(qword_member(view_qword.at({view->uav, view->reg})))});
-                            const spv::Id base = w.op(spv::OpIAdd, u64, {w.op(spv::OpLoad, u64, {ptr64}),
-                                                                         w.op(spv::OpUConvert, u64, {id_of(a[1])})});
+                            const spv::Id vword = view_word(w, *view);
+                            const spv::Id view_at = view_address(w, vword);
+                            const spv::Id base = w.op(spv::OpIAdd, u64, {view_at, w.op(spv::OpUConvert, u64, {id_of(a[1])})});
                             const size_t n = in.code == 139 ? 5 : 9;
                             const uint32_t mask = uint32_t(consts_.at(a[n - 2].index).value);
                             const spv::Id u32_psb = sb.makePointer(spv::StorageClassPhysicalStorageBuffer, u32);
@@ -2427,14 +2442,14 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                             if (in.code == 139) {
                                 // Out of range (see guard_heap_stores): read the view's
                                 // first word instead, and give 0.
-                                const spv::Id view_at = w.op(spv::OpLoad, u64, {ptr64});
+                                const spv::Id limit = view_limit(w, vword);
                                 const TypeDef& rd = types_.at(in.type.index);
                                 spv::Id members[5];
                                 for (uint32_t k = 0; k < 4; ++k) {
                                     const spv::Id mt = lower_type(rd.members[k]);
                                     if (!(mask & (1u << k))) { members[k] = sb.makeNullConstant(mt); continue; }
                                     const spv::Id off = k ? w.op(spv::OpIAdd, u32, {id_of(a[1]), sb.makeUintConstant(4 * k)}) : id_of(a[1]);
-                                    const spv::Id ok = w.op(spv::OpULessThan, boolean, {off, sb.makeUintConstant(kRootViewLimit)});
+                                    const spv::Id ok = w.op(spv::OpULessThan, boolean, {off, limit});
                                     const spv::Id at = k ? w.op(spv::OpIAdd, u64, {base, sb.makeUint64Constant(4 * k)}) : base;
                                     const spv::Id p = w.op(spv::OpConvertUToPtr, u32_psb, {w.op(spv::OpSelect, u64, {ok, at, view_at})});
                                     auto* ld = raw(spv::OpLoad, u32);
@@ -2514,11 +2529,11 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                     break;
                 }
                 case Op::HeapRawInRange: {
-                    if (root_view_of(a[0])) {
+                    if (auto view = root_view_of(a[0])) {
                         const spv::Id u32_t = sb.makeUintType(32);
                         const spv::Id at = in.code ? w.op(spv::OpIAdd, u32_t, {id_of(a[1]), sb.makeUintConstant(4 * in.code)})
                                                    : id_of(a[1]);
-                        r = w.op(spv::OpULessThan, boolean, {at, sb.makeUintConstant(kRootViewLimit)});
+                        r = w.op(spv::OpULessThan, boolean, {at, view_limit(w, view_word(w, *view))});
                         break;
                     }
                     const spv::Id buf = heap_buffer(a[0]);
