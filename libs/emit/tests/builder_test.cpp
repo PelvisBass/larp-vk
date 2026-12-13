@@ -438,3 +438,39 @@ TEST(Builder, RootViewAccessesAreBounded) {
     EXPECT_EQ(limits, 1u);
     EXPECT_GE(ult, 5u); // 2 load words, 2 store words, 1 atomic
 }
+
+// Every block is guarded, not only the first one with a guarded access: the
+// guard pass appends blocks, and once walked past the original blocks after
+// the first split (all later root-view stores went unbounded in the game).
+TEST(Builder, RootViewStoresInLaterBlocksAreBounded) {
+    namespace e = larpvk::emit;
+    e::Builder b;
+    const auto i1 = b.int_type(1), i8 = b.int_type(8), i32 = b.int_type(32);
+    const uint32_t entry = b.block(), second = b.block(), third = b.block();
+    auto k = [&](int64_t v) { return b.const_int(i32, v); };
+    const auto handle_t = b.struct_type({b.pointer_type(i8, 0)});
+    const auto bind_t = b.struct_type({i32, i32, i32, i8});
+    const e::Value bind = b.const_aggregate(bind_t, {k(0), k(0), k(1), b.const_int(i8, 1)});
+    const e::Value h = b.dx_op(entry, 217, handle_t, {bind, k(0), b.const_int(i1, 0)});
+    const e::Value off = b.opaque(entry, i32);
+    const e::Value iu = b.undef(i32);
+    b.dx_op(entry, 140, b.void_type(), {h, off, iu, k(1), iu, iu, iu, b.const_int(i8, 1), k(4)});
+    b.br(entry, second);
+    b.dx_op(second, 140, b.void_type(), {h, off, iu, k(2), iu, iu, iu, b.const_int(i8, 1), k(4)});
+    b.br(second, third);
+    b.dx_op(third, 140, b.void_type(), {h, off, iu, k(3), k(3), iu, iu, b.const_int(i8, 3), k(4)});
+    b.ret(third);
+    const auto r = b.finish();
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(validate(r.spirv), "");
+    size_t ult = 0, cond = 0;
+    for (size_t i = 5; i < r.spirv.size();) {
+        const uint32_t n = r.spirv[i] >> 16;
+        if (!n) break;
+        ult += (r.spirv[i] & 0xffff) == 176;  // OpULessThan
+        cond += (r.spirv[i] & 0xffff) == 250; // OpBranchConditional
+        i += n;
+    }
+    EXPECT_EQ(ult, 4u);  // one per stored word: 1 + 1 + 2
+    EXPECT_GE(cond, 4u);
+}

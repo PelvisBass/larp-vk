@@ -831,7 +831,12 @@ constexpr uint32_t kRootViewLimit = 0x7fff'0000u;
 void Builder::guard_heap_stores() {
     std::set<uint32_t> guarded;
     const Type i1 = int_type(1), i8 = int_type(8);
-    for (uint32_t b = 0; b < blocks_.size(); ++b) {
+    // Splitting appends blocks at the end, so each original block's chain of
+    // continuations is walked from it (`b`) while `ob` moves on to the next
+    // original block; appended blocks are scanned too (their stores are
+    // already in `guarded`).
+    for (uint32_t ob = 0; ob < blocks_.size(); ++ob) {
+        uint32_t b = ob;
         for (;;) {
             size_t p = 0;
             const auto& body = blocks_[b].body;
