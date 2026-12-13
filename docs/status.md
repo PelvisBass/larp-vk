@@ -48,20 +48,17 @@ console, on NVIDIA under Wine:
 5. **VRAM exhaustion also starves the driver's pipeline compiler.**
    Keep about 1 GiB of headroom and spill textures to NVIDIA's
    non-host-visible system memory type, which supports optimal tiling.
-6. **The title remaps pages under live imports** (measured 2026-12-13,
-   not yet fixed). It remaps 64 KiB pages inside buffers that are
-   already imported as host memory (thousands at one frame reset). A
-   host-pointer import pins the pages present at import time, so after a
-   remap the GPU reads stale pages. A layer must listen for the remap
-   notification (`title_memory_remapped` in the loader's GPU hooks) and
-   import those ranges again, re-pointing any resource built on them.
-   This is the leading suspect for the faults and hangs on entering the
-   3D world.
+6. **Listen for title remaps, but they are releases here.** The loader
+   tells GPU layers when title memory is unmapped or remapped
+   (`title_memory_remapped`). Measured on entering the 3D world: every
+   such event over a live Vulkan region was a release (thousands at one
+   frame reset), none a new mapping, so they did not cause the faults
+   there. Retiring the GPU backing on release made things worse.
 7. **An out-of-range heap index must not reach the heap.** Some
    programs read a descriptor index from memory and use it directly.
    `Builder::set_resource_heap_slots` (off by default) clamps every
    resource-heap index to the null descriptor in the last slot. This is
-   hardening, not a fix for item 6.
+   hardening; it did not stop the faults.
 8. **A driver divide-by-zero while recording.** On driver 620.85.02 a
    title thread hits an integer divide by zero inside
    `libnvidia-glcore` (offset `0xfb2b01`) while the driver encodes a GPU
