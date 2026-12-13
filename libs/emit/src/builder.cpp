@@ -811,12 +811,23 @@ private:
 
 } // namespace
 
+namespace {
+// Root-view byte offsets at or past this are out of range (guard_heap_stores).
+constexpr uint32_t kRootViewLimit = 0x7fff'0000u;
+} // namespace
+
 // Out-of-range raw view accesses must read 0 and drop stores (D3D12, which
 // the fork relies on). robustBufferAccess2 does not give that for storage
 // buffers through the descriptor heap on the RTX 5070 (620.85: reads return
 // in-range data, stores land in range; `rig heaprobust`), so the builder
 // checks bounds itself: loads select 0, stores are split into guarded
 // blocks here, before lowering.
+//
+// Root views are raw addresses with no size; their offsets are only bounded by
+// the translator's clamp (a wrapped offset becomes ~2 GiB, which on a host that
+// bounds buffers is dropped). Through a raw address it would be a real access
+// 2 GiB past the view, so offsets at or past kRootViewLimit count as out of
+// range the same way: loads read 0, stores and atomics are dropped.
 void Builder::guard_heap_stores() {
     std::set<uint32_t> guarded;
     const Type i1 = int_type(1), i8 = int_type(8);
@@ -827,7 +838,7 @@ void Builder::guard_heap_stores() {
             while (p < body.size()) {
                 const Inst& in = insts_[body[p]];
                 if (in.op == Op::DxOp && (in.code == 140 || in.code == 78 || in.code == 79) && !guarded.count(body[p]) &&
-                    heap_raw_slot(in.operands.at(0)))
+                    (heap_raw_slot(in.operands.at(0)) || root_view_of(in.operands.at(0))))
                     break;
                 ++p;
             }
@@ -893,7 +904,8 @@ void Builder::guard_heap_stores() {
 
 Builder::Result Builder::finish(Stage stage, uint32_t local_size_x) const {
     for (const Inst& in : insts_)
-        if (in.op == Op::DxOp && (in.code == 140 || in.code == 78 || in.code == 79) && heap_raw_slot(in.operands.at(0))) {
+        if (in.op == Op::DxOp && (in.code == 140 || in.code == 78 || in.code == 79) &&
+            (heap_raw_slot(in.operands.at(0)) || root_view_of(in.operands.at(0)))) {
             Builder guarded = *this;
             guarded.guard_heap_stores();
             return guarded.lower(stage, local_size_x);
@@ -2408,17 +2420,24 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                                 return w.op(spv::OpConvertUToPtr, u32_psb, {at});
                             };
                             if (in.code == 139) {
+                                // Out of range (see guard_heap_stores): read the view's
+                                // first word instead, and give 0.
+                                const spv::Id view_at = w.op(spv::OpLoad, u64, {ptr64});
                                 const TypeDef& rd = types_.at(in.type.index);
                                 spv::Id members[5];
                                 for (uint32_t k = 0; k < 4; ++k) {
                                     const spv::Id mt = lower_type(rd.members[k]);
                                     if (!(mask & (1u << k))) { members[k] = sb.makeNullConstant(mt); continue; }
-                                    const spv::Id p = word_ptr(k);
+                                    const spv::Id off = k ? w.op(spv::OpIAdd, u32, {id_of(a[1]), sb.makeUintConstant(4 * k)}) : id_of(a[1]);
+                                    const spv::Id ok = w.op(spv::OpULessThan, boolean, {off, sb.makeUintConstant(kRootViewLimit)});
+                                    const spv::Id at = k ? w.op(spv::OpIAdd, u64, {base, sb.makeUint64Constant(4 * k)}) : base;
+                                    const spv::Id p = w.op(spv::OpConvertUToPtr, u32_psb, {w.op(spv::OpSelect, u64, {ok, at, view_at})});
                                     auto* ld = raw(spv::OpLoad, u32);
                                     ld->add_id(p);
                                     ld->add_literal(spv::MemoryAccessAlignedMask);
                                     ld->add_literal(4);
-                                    members[k] = mt == u32 ? ld->id : w.op(spv::OpBitcast, mt, {ld->id});
+                                    const spv::Id word = w.op(spv::OpSelect, u32, {ok, ld->id, sb.makeUintConstant(0)});
+                                    members[k] = mt == u32 ? word : w.op(spv::OpBitcast, mt, {word});
                                 }
                                 members[4] = sb.makeUintConstant(0);
                                 auto* c = raw(spv::OpCompositeConstruct, rt);
@@ -2490,6 +2509,13 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                     break;
                 }
                 case Op::HeapRawInRange: {
+                    if (root_view_of(a[0])) {
+                        const spv::Id u32_t = sb.makeUintType(32);
+                        const spv::Id at = in.code ? w.op(spv::OpIAdd, u32_t, {id_of(a[1]), sb.makeUintConstant(4 * in.code)})
+                                                   : id_of(a[1]);
+                        r = w.op(spv::OpULessThan, boolean, {at, sb.makeUintConstant(kRootViewLimit)});
+                        break;
+                    }
                     const spv::Id buf = heap_buffer(a[0]);
                     const spv::Id u32_t = sb.makeUintType(32);
                     const spv::Id word0 = w.op(spv::OpShiftRightLogical, u32_t, {id_of(a[1]), sb.makeUintConstant(2)});

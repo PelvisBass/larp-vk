@@ -400,3 +400,41 @@ TEST(EmitC, DualSourceBlendPatch) {
     EXPECT_EQ(out.word_count, before_words + 8u);
     larpvk_spirv_free(&out);
 }
+
+// Root views are raw addresses: a load, a store and an atomic through one are
+// bounded (offsets at or past 0x7fff0000 read 0 and are dropped), so a wrapped
+// offset the translator clamped to ~2 GiB does not reach memory 2 GiB away.
+TEST(Builder, RootViewAccessesAreBounded) {
+    namespace e = larpvk::emit;
+    e::Builder b;
+    const auto i1 = b.int_type(1), i8 = b.int_type(8), i32 = b.int_type(32);
+    const uint32_t entry = b.block();
+    auto k = [&](int64_t v) { return b.const_int(i32, v); };
+    const auto handle_t = b.struct_type({b.pointer_type(i8, 0)});
+    const auto bind_t = b.struct_type({i32, i32, i32, i8});
+    // createHandleFromBinding {u0, space 1, UAV}
+    const e::Value bind = b.const_aggregate(bind_t, {k(0), k(0), k(1), b.const_int(i8, 1)});
+    const e::Value h = b.dx_op(entry, 217, handle_t, {bind, k(0), b.const_int(i1, 0)});
+    const e::Value off = b.opaque(entry, i32);
+    const e::Value iu = b.undef(i32);
+    const auto resret = b.struct_type({i32, i32, i32, i32, i32});
+    const e::Value ld = b.dx_op(entry, 139, resret, {h, off, iu, b.const_int(i8, 3), k(4)});
+    const e::Value x = b.extract(entry, ld, 1);
+    b.dx_op(entry, 140, b.void_type(), {h, off, iu, x, x, iu, iu, b.const_int(i8, 3), k(4)});
+    const e::Value old = b.dx_op(entry, 78, i32, {h, k(0), off, iu, iu, k(1)});
+    b.opaque(entry, b.void_type(), {old});
+    b.ret(entry);
+    const auto r = b.finish();
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(validate(r.spirv), "");
+    size_t limits = 0, ult = 0;
+    for (size_t i = 5; i < r.spirv.size();) {
+        const uint32_t n = r.spirv[i] >> 16;
+        if (!n) break;
+        if ((r.spirv[i] & 0xffff) == 43 && n == 4 && r.spirv[i + 3] == 0x7fff0000u) ++limits; // OpConstant
+        if ((r.spirv[i] & 0xffff) == 176) ++ult;                                                // OpULessThan
+        i += n;
+    }
+    EXPECT_EQ(limits, 1u);
+    EXPECT_GE(ult, 5u); // 2 load words, 2 store words, 1 atomic
+}
