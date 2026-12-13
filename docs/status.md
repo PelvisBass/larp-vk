@@ -25,7 +25,8 @@ the Milestone M6 summary is
 An experimental Vulkan 1.4 backend (not public) links `emit`, `vktranslate`, `texlayout`, volk
 and VMA from this repository. On the RTX 5070 under GE-Proton it runs
 the game's startup, setup and loading screens at 4K and enters the 3D
-world's first submits; it does not yet reach a stable in-world frame.
+world's first submits; it does not yet reach a stable in-world frame
+(it now runs a few seconds further, to frame ~370, with no driver crash).
 Pieces that turned out to be general were moved back here
 (`Builder::set_root_view_base_bytes`, `Builder::set_resource_heap_slots`,
 `vktranslate` `indirect` and `copy`).
@@ -59,11 +60,31 @@ console, on NVIDIA under Wine:
    `Builder::set_resource_heap_slots` (off by default) clamps every
    resource-heap index to the null descriptor in the last slot. This is
    hardening; it did not stop the faults.
-8. **A driver divide-by-zero while recording.** On driver 620.85.02 a
-   title thread hits an integer divide by zero inside
-   `libnvidia-glcore` (offset `0xfb2b01`) while the driver encodes a GPU
-   command. The calling Vulkan command is not identified yet; the
-   shader being compiled at the time compiles fine on its own.
+8. **A driver divide-by-zero is fallout from a GPU fault.** On driver
+   620.85.02 a thread hits an integer divide by zero inside
+   `libnvidia-glcore` (offset `0xfb2b01`) a few seconds *after* the GPU
+   faults (the kernel log's Xid always comes first). Fix the GPU fault,
+   not this.
+9. **Root-view offsets need a bound.** Root views become raw buffer
+   addresses with no size. A translator that clamps wrapped offsets to
+   just under 2 GiB (so a bounded buffer drops the access) turns them
+   into real writes 2 GiB past the view: measured as a write fault at
+   exactly view + `0x7fffffc0`. `emit` now treats root-view offsets at or
+   past `0x7fff0000` as out of range (loads read 0, stores and atomics
+   are dropped), like heap raw views.
+10. **Shaders read past what the title has committed or imported.**
+   `VK_EXT_device_fault` (supported here; read it after device loss)
+   showed reads at the first bytes after a host import, into title
+   memory that was either a separate import with its own GPU address or
+   committed later and never imported. Merging adjacent imports helps;
+   committing a few MiB of the reservation ahead of each read-write
+   import and importing it too removed the read faults in the runs
+   measured. A sparse buffer over the reservation is not possible here:
+   sparse buffers take only memory type `0x2`, host imports only `0xc`.
+11. **What is left at world entry:** one context-switch timeout
+   (`Xid 109`) per run, on a mesh-shader indirect draw (loop-free mesh
+   stage; the pixel stage is the suspect) or on a very large 1x1x1
+   compute program reading an address outside any known memory.
 
 ## Next
 
