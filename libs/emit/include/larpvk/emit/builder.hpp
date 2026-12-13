@@ -163,6 +163,11 @@ public:
     /// Reserve a minimum byte offset (8-byte aligned) for root view 64-bit addresses in push data,
     /// allowing multi-stage pipelines (e.g. VS/MS + PS) to place stage root views in disjoint slots.
     void set_root_view_base_bytes(uint32_t byte_offset) noexcept { root_view_base_qword_ = byte_offset / 8; }
+    /// Resource-heap size in slots. When set, every resource-heap index a
+    /// shader computes is clamped to slots - 1 (the host keeps a null
+    /// descriptor there), so an index read from bad memory cannot reach past
+    /// the heap. 0 (the default): no clamp.
+    void set_resource_heap_slots(uint32_t slots) noexcept { resource_heap_slots_ = slots; }
 
     /// Stand-in for a shader-model operation: a value of type `t` (nothing
     /// for void). `operands` are kept as uses, not emitted.
@@ -288,6 +293,7 @@ private:
     uint32_t threads_[3] = {0, 0, 0};
     uint64_t shader_flags_ = 0;
     uint32_t root_view_base_qword_ = 0;
+    uint32_t resource_heap_slots_ = 0;
     /// Where clip distance element `e` starts in the ClipDistance array, and that array's size.
     std::pair<uint32_t, uint32_t> clip_place(const std::vector<SigElement>& sig, const SigElement& e) const;
     /// Whether signature element `e` (an input if `input`) has a form in `sig_stage_`.

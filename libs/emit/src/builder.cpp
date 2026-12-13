@@ -1220,12 +1220,20 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
             }
             return v;
         };
+        // A resource-heap index kept inside the heap (set_resource_heap_slots).
+        auto clamp_heap_slot = [&](DxilWriter& w, spv::Id slot) -> spv::Id {
+            if (resource_heap_slots_ == 0) return slot;
+            const spv::Id u32t = sb.makeUintType(32);
+            const spv::Id last = sb.makeUintConstant(resource_heap_slots_ - 1);
+            const spv::Id in = w.op(spv::OpULessThanEqual, sb.makeBoolType(), {slot, last});
+            return w.op(spv::OpSelect, u32t, {in, slot, last});
+        };
         heap_buffer = [&](Value handle) -> spv::Id {
             // The storage buffer at the handle's heap slot; NonUniform as
             // createHandleFromHeap says.
             const HeapIds& h = heap_ids();
             const Inst& mk = insts_.at(insts_.at(handle.index).operands[0].index);
-            const spv::Id slot = id_of(*heap_raw_slot(handle));
+            const spv::Id slot = clamp_heap_slot(*cur_writer, id_of(*heap_raw_slot(handle)));
             const spv::Id desc = cur_writer->op(spv::OpUntypedAccessChainKHR, h.uc_ptr, {h.slots, h.heap, slot});
             if (mk.operands.size() > 2 &&
                 !(mk.operands[2].kind == Value::Const && consts_.at(mk.operands[2].index).value == 0)) {
@@ -1426,7 +1434,7 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                             arr = sb.makeRuntimeArray(type);
                             sb.addDecorationId(arr, spv::DecorationArrayStrideIdEXT, {stride});
                         }
-                        const spv::Id slot = id_of(v.slot);
+                        const spv::Id slot = v.sampler ? id_of(v.slot) : clamp_heap_slot(w, id_of(v.slot));
                         const spv::Id desc = w.op(spv::OpUntypedAccessChainKHR, h.uc_ptr, {arr, heap, slot});
                         const spv::Id x = w.op(spv::OpLoad, type, {desc});
                         if (v.nonuniform) {
@@ -1673,7 +1681,7 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                                 sb.addDecorationId(cbv_slots, spv::DecorationArrayStrideIdEXT, {h.stride});
                                 cbv_ptr = sb.makeUntypedPointer(spv::StorageClassUniform);
                             }
-                            const spv::Id slot = id_of(v->slot);
+                            const spv::Id slot = clamp_heap_slot(w, id_of(v->slot));
                             const spv::Id desc = w.op(spv::OpUntypedAccessChainKHR, h.uc_ptr, {cbv_slots, h.heap, slot});
                             const spv::Id buf = w.op(spv::OpBufferPointerEXT, cbv_ptr, {desc});
                             if (v->nonuniform) {
@@ -2357,7 +2365,7 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                                 arr = sb.makeRuntimeArray(img_t);
                                 sb.addDecorationId(arr, spv::DecorationArrayStrideIdEXT, {h.stride});
                             }
-                            const spv::Id slot = id_of(v.slot);
+                            const spv::Id slot = clamp_heap_slot(w, id_of(v.slot));
                             const spv::Id desc = w.op(spv::OpUntypedAccessChainKHR, h.uc_ptr, {arr, h.heap, slot});
                             if (v.nonuniform) {
                                 sb.addCapability(spv::CapabilityShaderNonUniform);
