@@ -2202,6 +2202,11 @@ Builder::Result Builder::lower(Stage stage, uint32_t local_size_x) const {
                         auto builtin_var = [&](spv::BuiltIn which, spv::Id type) {
                             const spv::Id v = module.create_variable(sc, arrayed(type), e.name.c_str());
                             sb.addDecoration(v, spv::DecorationBuiltIn, which);
+                            // An output position is invariant (as DXVK does by default): a
+                            // depth pre-pass and a later pass drawing the same geometry with
+                            // EQUAL / GREATER_EQUAL need bit-identical depths, which drivers
+                            // only promise between pipelines when the position is invariant.
+                            if (!input && which == spv::BuiltInPosition) sb.addDecoration(v, spv::DecorationInvariant);
                             if (input) module.register_builtin_shader_input(v, which);
                             else module.register_builtin_shader_output(v, which);
                             return v;
