@@ -104,6 +104,16 @@ struct RasterState {
     /// requires 0), wireframe (`fillModeNonSolid`).
     bool needs_depth_clamp = false, needs_depth_bias_clamp = false, needs_fill_mode_non_solid = false;
 };
+
+/// D3D clamps every fragment's depth, SV_Depth included, to the viewport's
+/// MinDepth..MaxDepth; Vulkan clamps only with depthClampEnable, which on
+/// its own also turns near/far clipping off. Titles rely on the clamp
+/// (a full-screen pass under a 0..0 viewport resets depth whatever the
+/// shader writes). Where the device has VK_EXT_depth_clip_enable
+/// (`depthClipEnable`, plus the `depthClamp` feature): set
+/// `info.depthClampEnable` and chain this, which keeps D3D's
+/// DepthClipEnable as the clip switch. As vkd3d-proton does.
+VkPipelineRasterizationDepthClipStateCreateInfoEXT d3d_depth_clip(const RasterState& s) noexcept;
 RasterState rasterizer_state(const D3D12Rasterizer& d);
 
 /// `depth_bounds`: subobject 21's DepthBoundsTestEnable (bounds dynamic).

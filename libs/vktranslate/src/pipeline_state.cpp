@@ -183,4 +183,11 @@ VkPrimitiveTopology topology(uint32_t d3d) {
     }
 }
 
+VkPipelineRasterizationDepthClipStateCreateInfoEXT d3d_depth_clip(const RasterState& s) noexcept {
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT c{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT};
+    c.depthClipEnable = s.depth_clip ? VK_TRUE : VK_FALSE;
+    return c;
+}
+
 } // namespace larpvk::translate
