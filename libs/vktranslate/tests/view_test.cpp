@@ -163,3 +163,10 @@ TEST(DsvView, TypelessDepthAndReadOnlyFlags) {
     EXPECT_TRUE(v.read_only_depth);
     EXPECT_FALSE(v.read_only_stencil);
 }
+
+TEST(Image, IntegerUavImagesMayBeViewedAsPackedFormats) {
+    // R32_UINT written through a UAV, read back as R9G9B9E5.
+    EXPECT_TRUE(image_for(tex2d(42, kAllowUnorderedAccess)).info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+    EXPECT_FALSE(image_for(tex2d(42, 0)).info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+    EXPECT_FALSE(image_for(tex2d(28, kAllowUnorderedAccess)).info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+}

@@ -130,8 +130,14 @@ Image image_for(const Resource& r) noexcept {
         i.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     // Views of a typeless family name its members. D3D12 allows no other
     // casts without castable-format lists, and MUTABLE_FORMAT can cost
-    // compression, so other formats go without it.
-    if (!depth && format(r.format).channels == Channels::Typeless)
+    // compression, so other formats go without it, with one exception:
+    // 32-bit integer images with unordered access. Console titles write
+    // packed formats through them (R32_UINT written, read back as
+    // R9G9B9E5), and storage images are rarely compressed anyway.
+    const Format fm = format(r.format);
+    const bool packed_uav = (r.flags & kAllowUnorderedAccess) && fm.block == 1 && fm.bytes == 4 &&
+                            (fm.channels == Channels::Uint || fm.channels == Channels::Sint);
+    if (!depth && (fm.channels == Channels::Typeless || packed_uav))
         i.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     // Any 2D texture with six or more layers may be viewed as a cube.
     if (r.dimension == 3 && i.arrayLayers >= 6 && i.samples == VK_SAMPLE_COUNT_1_BIT)
