@@ -1,6 +1,6 @@
 # Status
 
-Last updated: 2026-12-13.
+Last updated: 2026-12-14.
 
 A short summary of where larp-vk stands. The detailed working log
 (measurements, dead ends, exact commands) up to this date is
@@ -25,8 +25,12 @@ the Milestone M6 summary is
 An experimental Vulkan 1.4 backend (not public) links `emit`, `vktranslate`, `texlayout`, volk
 and VMA from this repository. On the RTX 5070 under GE-Proton it runs
 the game's startup, setup and loading screens at 4K and enters the 3D
-world's first submits; it does not yet reach a stable in-world frame
-(it now runs a few seconds further, to frame ~370, with no driver crash).
+world. In individual runs it drew the city into the G-buffer with real
+depth testing and correct occlusion, but it never reached a stable
+in-world frame: almost every run crashes on a title thread a few frames
+after world entry (see 16). Work on that backend has stopped
+(2026-12-14); this list is what it taught.
+Debugging techniques from it: [`guides/gpu-debugging.md`](guides/gpu-debugging.md).
 Pieces that turned out to be general were moved back here
 (`Builder::set_root_view_base_bytes`, `Builder::set_resource_heap_slots`,
 `vktranslate` `indirect` and `copy`).
@@ -86,6 +90,51 @@ console, on NVIDIA under Wine:
    stage; the pixel stage is the suspect) or on a very large 1x1x1
    compute program reading an address outside any known memory.
 
+12. **Validation layer under Wine needs its own loader** (Wine's
+   `vulkan-1.dll` lists no layers). Setup and caveats in the debugging
+   guide. Its first boot found three things now fixed here: D16S8 has
+   no features on NVIDIA (`set_refused_formats`, D24S8 stand-in), R32_UINT
+   UAV images viewed as R9G9B9E5 need `MUTABLE_FORMAT`, and D3D's
+   viewport depth clamp (`d3d_depth_clip`).
+13. **The shader heap is the structural limit.** NVIDIA reports
+   "failed to allocate shader memory" once enough large programs are
+   resident; the validation layer makes it worse. Long term: fewer,
+   smaller resident programs (dedupe, eviction once safe, outlining).
+14. **A full-screen constant-depth surface was the title's own.** Depth
+   dumps of failed world frames held one value (z/w = 0.99943) over most
+   pixels. Stencil tagging traced it to one mesh shader, and GPU printf
+   to a single quad at the near plane covering the view, identical in
+   every run, drawn with ordinary state (viewport 0..1, clamp, GEQUAL).
+   The title's presented frames fade to black at that moment, so it is
+   most likely its loading cover. Pushing that quad to the far plane
+   showed the world with 92.9% G-buffer content (one run). Lesson: check
+   whether "wrong" content is the title's before debugging the translator.
+15. **A static stencil reference is overridden by a recorded
+   `vkCmdSetStencilReference`** on NVIDIA, even when the bound pipeline
+   does not declare it dynamic. Only matters for debug pipelines that
+   change the title's stencil state (guide §2).
+16. **The world-entry crashes are not solved.** A title streaming thread
+   reads an object in GPU-imported title memory holding
+   `{0, 0, -1, -1}` and follows the −1 (or a pointer with +inf in its
+   upper half). Ruled out, each over 4–6 runs:
+   - a fence or timing race on our side: waiting for queue idle after
+     every submit crashed the same (6/6);
+   - root-UAV overruns: clipping every root UAV to 4 KiB with the
+     emitted bounds check still crashed 3/6;
+   - the compute shader whose root UAV covered the object: skipping it
+     changed nothing (the "writer" match was only address overlap;
+     root views have no size);
+   - CPU-side `Write32`/`Write64` at record time, unimplemented list
+     methods, `CopyMemory` overruns, `Map` returning null.
+   The validation layer only delays the crash. Best remaining leads:
+   (a) **missing GPU output** rather than a stomp: −1 may be the title's
+   "not filled yet" state for data a skipped or dropped pipeline should
+   have produced; (b) a title-thread race our timing exposes.
+17. **ExecuteIndirect signatures with state-changing arguments** are
+   planned as not native by `vktranslate` `indirect` and were skipped by
+   the backend. None appeared in the runs measured, but a backend needs
+   an emulation path (per-command root updates) before relying on it.
+
 ## Next
 
 1. The G-buffer's 2 missing pixels: a capture that records the meshlet
@@ -95,8 +144,12 @@ console, on NVIDIA under Wine:
 3. More draw programs through `tools/game-case/extract_draw.py`.
 4. Replay whole recorded command lists with their barriers using
    `vktranslate` `barrier`.
-5. Keep moving general pieces of the live backend into this repository
-   with tests.
+5. Keep moving general pieces of a live backend into this repository
+   with tests. A future backend (any fork) should start from the
+   findings above and the debugging guide.
+6. If a backend is picked up again: the world-entry crash (16), starting
+   with lead (a): run with no skipped pipelines (carefully, see
+   `running-the-game.md`) and catch the first write to a crash object.
 
 ## Known upstream issues (not filed)
 

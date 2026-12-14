@@ -2,7 +2,7 @@
 
 This file is the entry point for any AI model or person picking up the
 work. Read it fully, then [`docs/status.md`](docs/status.md). Last
-updated 2026-12-11.
+updated 2026-12-14.
 
 ## 1. What this project is
 
@@ -78,6 +78,14 @@ Running the game: read [`docs/guides/running-the-game.md`](docs/guides/running-t
   - **Suspected trigger:** that run used heap slot 7423
     (`LARP_RECORD_HEAP=auto,7423`). Treat it as unsafe until proven
     otherwise.
+- **GPU printf on many shaders ran the machine out of memory**
+  (2026-12-14). Instrument one module, guard each print, keep the
+  printf buffer at its default. See
+  [`docs/guides/gpu-debugging.md`](docs/guides/gpu-debugging.md).
+- **Single runs lie.** World-entry results were random per run; repeat
+  every experiment 4–6 times and count, hangs separately.
+- **A writer whose range covers an address did not necessarily write it.**
+  Root views have no size; skip the suspect and re-measure before blaming.
 - **`/tmp` is a 16 GB RAM disk.** Put large outputs in `~/.cache`.
 - **`pgrep -f` matches your own shell loop.** Check by PID.
 - **A "match" can check nothing.** The rig reports "checks nothing"
@@ -134,6 +142,12 @@ Machine-specific paths (the game folder, the probe cache layout) are in
 purpose.
 
 ## 7. Where to pick up
+
+A live Vulkan backend built on these libraries (not public) reached the
+3D world but stopped on title-thread crashes after world entry;
+[`docs/status.md`](docs/status.md) findings 12–17 and
+[`docs/guides/gpu-debugging.md`](docs/guides/gpu-debugging.md) hold what
+it taught. Read them before building another backend.
 
 See "Next" in [`docs/status.md`](docs/status.md) and "Not done (next,
 in order)" in [`docs/history/2026-12-11-status-log.md`](docs/history/2026-12-11-status-log.md). In short:

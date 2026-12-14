@@ -20,6 +20,7 @@
 | Document | What it is |
 |---|---|
 | [`guides/running-the-game.md`](guides/running-the-game.md) | Running the game safely for measurements and captures (Wine/Proton, NVIDIA) |
+| [`guides/gpu-debugging.md`](guides/gpu-debugging.md) | Debugging a live backend: per-run measures, stencil tagging, one-shader GPU printf, validation under Wine, crash register describing |
 | [`../tools/game-probe/README.md`](../tools/game-probe/README.md) | The logging patch for the fork and what it records |
 | [`../tools/game-case/README.md`](../tools/game-case/README.md) | Turning captures into replayable cases |
 
