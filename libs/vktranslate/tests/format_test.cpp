@@ -83,3 +83,14 @@ TEST(Format, StandIns) {
     EXPECT_EQ(target_stand_in(118), VK_FORMAT_D24_UNORM_S8_UINT);
     EXPECT_EQ(target_stand_in(28), VK_FORMAT_R8G8B8A8_UNORM);
 }
+
+TEST(Format, RefusedFormatsUseStandIns) {
+    const VkFormat refused[] = {VK_FORMAT_D16_UNORM_S8_UINT};
+    set_refused_formats(refused);
+    for (uint32_t d : {118u, 119u, 120u}) EXPECT_EQ(format(d).vk, VK_FORMAT_D24_UNORM_S8_UINT) << d;
+    EXPECT_EQ(format(118).bytes, 3); // the title's layout is unchanged
+    EXPECT_EQ(format(28).vk, VK_FORMAT_R8G8B8A8_UNORM);
+    EXPECT_EQ(host_format(118, VK_FORMAT_D16_UNORM_S8_UINT), VK_FORMAT_D24_UNORM_S8_UINT);
+    set_refused_formats({});
+    EXPECT_EQ(format(118).vk, VK_FORMAT_D16_UNORM_S8_UINT);
+}

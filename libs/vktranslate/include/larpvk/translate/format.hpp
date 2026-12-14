@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vulkan/vulkan_core.h>
 
 namespace larpvk::translate {
@@ -59,5 +60,17 @@ uint32_t view_kind_bits(uint32_t dxgi) noexcept;
 /// device refuses the original is the caller's to ask
 /// (`vkGetPhysicalDeviceFormatProperties2`).
 VkFormat target_stand_in(uint32_t dxgi) noexcept;
+
+/// Formats the device refuses outright (no features with optimal tiling,
+/// e.g. `VK_FORMAT_D16_UNORM_S8_UINT` on some vendors). From then on,
+/// `format()` and the image/view/pipeline translations use
+/// `target_stand_in` for every format whose Vulkan format is in the set,
+/// so images, views and pipelines stay in agreement. Call once, before
+/// translating anything (not thread-safe against concurrent translation).
+/// At most 16 formats are kept.
+void set_refused_formats(std::span<const VkFormat> refused) noexcept;
+
+/// `vk`, or the stand-in for `dxgi` when `vk` is a refused format.
+VkFormat host_format(uint32_t dxgi, VkFormat vk) noexcept;
 
 } // namespace larpvk::translate

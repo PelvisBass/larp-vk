@@ -156,9 +156,37 @@ constexpr std::array<Format, 192> make_table() {
 
 constexpr auto table = make_table();
 
+Format raw_format(uint32_t dxgi) noexcept { return dxgi < table.size() ? table[dxgi] : none; }
+
+std::array<VkFormat, 16> g_refused{};
+size_t g_refused_n = 0;
+
+bool refused(VkFormat vk) noexcept {
+    if (vk == VK_FORMAT_UNDEFINED) return false;
+    for (size_t i = 0; i < g_refused_n; ++i)
+        if (g_refused[i] == vk) return true;
+    return false;
+}
+
+VkFormat raw_stand_in(uint32_t dxgi) noexcept;
+
 } // namespace
 
-Format format(uint32_t dxgi) noexcept { return dxgi < table.size() ? table[dxgi] : none; }
+void set_refused_formats(std::span<const VkFormat> list) noexcept {
+    g_refused_n = 0;
+    for (const VkFormat f : list)
+        if (g_refused_n < g_refused.size()) g_refused[g_refused_n++] = f;
+}
+
+VkFormat host_format(uint32_t dxgi, VkFormat vk) noexcept {
+    return refused(vk) ? raw_stand_in(dxgi) : vk;
+}
+
+Format format(uint32_t dxgi) noexcept {
+    Format r = raw_format(dxgi);
+    r.vk = host_format(dxgi, r.vk);
+    return r;
+}
 
 // Derived from larp crates/larp-gpu/src/descriptor/host.rs (`view_kind`)
 // and crates/larp-shader/src/emit/shader.rs (`VIEW_INTEGER`,
@@ -176,7 +204,10 @@ uint32_t view_kind_bits(uint32_t dxgi) noexcept {
 
 // Derived from larp crates/larp-gpu/src/resource.rs (`pc_format`,
 // `target_format`) @ 9135afc: the same stand-ins and their reasons.
-VkFormat target_stand_in(uint32_t dxgi) noexcept {
+VkFormat target_stand_in(uint32_t dxgi) noexcept { return raw_stand_in(dxgi); }
+
+namespace {
+VkFormat raw_stand_in(uint32_t dxgi) noexcept {
     switch (dxgi) {
     case 115: // B4G4R4A4: every 4-bit level is exact in 8 bits.
         return VK_FORMAT_R8G8B8A8_UNORM;
@@ -189,8 +220,9 @@ VkFormat target_stand_in(uint32_t dxgi) noexcept {
     case 120: // 16-bit depth with stencil: 24-bit depth holds it.
         return VK_FORMAT_D24_UNORM_S8_UINT;
     default:
-        return format(dxgi).vk;
+        return raw_format(dxgi).vk;
     }
 }
+} // namespace
 
 } // namespace larpvk::translate

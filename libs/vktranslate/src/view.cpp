@@ -34,7 +34,7 @@ VkFormat depth_format(uint32_t dxgi) noexcept {
     case 53: case 55: case 56: return VK_FORMAT_D16_UNORM;           // R16_TYPELESS, D16_UNORM, R16_UNORM
     case 44: case 45: case 46: case 47: return VK_FORMAT_D24_UNORM_S8_UINT;
     case 19: case 20: case 21: case 22: return VK_FORMAT_D32_SFLOAT_S8_UINT;
-    case 118: case 119: case 120: return VK_FORMAT_D16_UNORM_S8_UINT; // stand-in: target_stand_in
+    case 118: case 119: case 120: return host_format(dxgi, VK_FORMAT_D16_UNORM_S8_UINT);
     default: return VK_FORMAT_UNDEFINED;
     }
 }
